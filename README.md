@@ -19,6 +19,18 @@ Run as root on a Proxmox VE host (PVE 6/7/8/9, amd64 or arm64).
 
 Paid `enterprise.proxmox.com` still requires a real vendor key. The script disables it and uses the official free no-subscription repos, which carry the same Proxmox and Ceph packages.
 
+## One-line install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/teampcp/JewMox/main/jewmox-install.py -o /tmp/jewmox-install.py && sudo python3 /tmp/jewmox-install.py
+```
+
+If the file is already on the machine:
+
+```bash
+sudo python3 jewmox-install.py
+```
+
 ## Commands
 
 | Command | What it does |
