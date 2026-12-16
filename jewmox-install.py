@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""proxmoxcrack.py - Proxmox VE enterprise subscription unlocker and JewMOX rebrand.
+"""jewmox-install.py - Proxmox VE enterprise subscription unlocker and JewMOX rebrand.
 
 Single-file, stdlib-only script for Proxmox VE 6/7/8/9. Run as root.
 
@@ -18,11 +18,11 @@ script disables it cleanly and uses the official free no-subscription repos,
 which carry the same Proxmox and Ceph packages.
 
 Usage:
-  sudo python3 proxmoxcrack.py
-  sudo python3 proxmoxcrack.py --dry-run
-  sudo python3 proxmoxcrack.py --check
-  sudo python3 proxmoxcrack.py --restore
-  sudo python3 proxmoxcrack.py --uninstall
+  sudo python3 jewmox-install.py
+  sudo python3 jewmox-install.py --dry-run
+  sudo python3 jewmox-install.py --check
+  sudo python3 jewmox-install.py --restore
+  sudo python3 jewmox-install.py --uninstall
 """
 
 from __future__ import annotations
@@ -68,16 +68,19 @@ YEW_MANIFEST = YEW_DIR / "manifest.json"
 SUBSCRIPTION_FILE = Path("/etc/subscription")
 APT_SOURCES = Path("/etc/apt/sources.list")
 APT_DIR = Path("/etc/apt/sources.list.d")
-APT_HOOK = Path("/etc/apt/apt.conf.d/99proxmoxcrack")
-SELF_DEST = Path("/usr/local/sbin/proxmoxcrack.py")
-DEFAULT_STATE_DIR = Path("/var/lib/proxmoxcrack")
+APT_HOOK = Path("/etc/apt/apt.conf.d/99jewmox-install")
+SELF_DEST = Path("/usr/local/sbin/jewmox-install.py")
+DEFAULT_STATE_DIR = Path("/var/lib/jewmox-install")
 
 LEGACY_HOOK = Path("/etc/apt/apt.conf.d/99jewmox-crack")
 LEGACY_FILES = [
     Path("/usr/local/sbin/jewmox-crack.sh"),
     Path("/usr/local/sbin/jewmox-rebrand.sh"),
+    Path("/etc/apt/apt.conf.d/99proxmoxcrack"),
+    Path("/usr/local/sbin/proxmoxcrack.py"),
 ]
 LEGACY_ASSET_DIR = Path("/usr/local/share/jewmox")
+LEGACY_STATE_DIR = Path("/var/lib/proxmoxcrack")
 
 # Fake license parameters (level "p" = Premium; 8 sockets covers dual-socket)
 SUBSCRIPTION_PRODUCT = "Proxmox VE Enterprise (JewMOX)"
@@ -363,7 +366,32 @@ class State:
         self._journal: List[Dict[str, Any]] = []
         self._journal_paths: Set[str] = set()
         self._created_backups: List[Path] = []
+        self._migrate_legacy_state_dir()
         self._load()
+
+    def _migrate_legacy_state_dir(self) -> None:
+        if self.cfg.state_dir != DEFAULT_STATE_DIR:
+            return
+        if self.manifest_path.exists() or not LEGACY_STATE_DIR.exists():
+            return
+        if self.cfg.dry_run or self.cfg.check_only:
+            return
+        try:
+            shutil.move(str(LEGACY_STATE_DIR), str(self.state_dir))
+            if self.manifest_path.exists():
+                data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+                for entry in (data.get("files") or {}).values():
+                    if isinstance(entry, dict) and isinstance(entry.get("backup"), str):
+                        entry["backup"] = entry["backup"].replace(
+                            str(LEGACY_STATE_DIR), str(DEFAULT_STATE_DIR)
+                        )
+                self.manifest_path.write_text(
+                    json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+                )
+                os.chmod(str(self.manifest_path), 0o600)
+            self.log.info(f"migrated state directory {LEGACY_STATE_DIR} -> {self.state_dir}")
+        except OSError as exc:
+            self.log.warn(f"could not migrate state directory: {exc}")
 
     def _empty_manifest(self) -> Dict[str, Any]:
         return {
@@ -478,7 +506,7 @@ class State:
         except OSError:
             fh.close()
             raise RuntimeError(
-                "another proxmoxcrack run is already in progress (lock held)"
+                "another jewmox-install run is already in progress (lock held)"
             )
         self._lock_fh = fh
         self.migrate_legacy_backups()
@@ -977,14 +1005,22 @@ def _insert_after_line(src: str, match_end: int, block: str) -> str:
     return src[:match_end] + block + src[match_end:]
 
 
+def _has_marker(src: str, suffix: str) -> bool:
+    return (
+        f"jewmox-install: {suffix}" in src
+        or f"ProxmoxCrack: {suffix}" in src
+    )
+
+
 def patch_subscription_source(src: str, pve_major: int) -> Tuple[str, List[str]]:
     """Return (new_source, list_of_applied_patch_names)."""
     applied: List[str] = []
     status = "Active" if pve_major and pve_major <= 6 else "active"
 
     # 1. read_etc_subscription / PVE 6 read_etc_pve_subscription override
-    read_marker = "# ProxmoxCrack: read_etc_subscription override"
-    if read_marker not in src:
+    read_suffix = "read_etc_subscription override"
+    read_marker = f"# jewmox-install: {read_suffix}"
+    if not _has_marker(src, read_suffix):
         m = re.search(
             r"(?m)^(?P<ind>[ \t]*)sub\s+(?:read_etc_subscription|read_etc_pve_subscription)\s*(?:\([^)]*\))?\s*\{[ \t]*\r?\n",
             src,
@@ -1007,8 +1043,9 @@ def patch_subscription_source(src: str, pve_major: int) -> Tuple[str, List[str]]
             applied.append("read_etc_subscription override")
 
     # 2. write_etc_subscription override (keeps active file on Check/Upload)
-    write_marker = "# ProxmoxCrack: write_etc_subscription override"
-    if write_marker not in src:
+    write_suffix = "write_etc_subscription override"
+    write_marker = f"# jewmox-install: {write_suffix}"
+    if not _has_marker(src, write_suffix):
         m = re.search(
             r"(?ms)^(?P<ind>[ \t]*)sub\s+write_etc_subscription\s*(?:\([^)]*\))?\s*\{\s*\r?\n"
             r"(?P<ind2>[ \t]*)my\s*\(\s*\$info\s*\)\s*=\s*@_;[ \t]*\r?\n",
@@ -1022,8 +1059,9 @@ def patch_subscription_source(src: str, pve_major: int) -> Tuple[str, List[str]]
 
     # 3. Make update/set/delete no-ops so endpoints cannot overwrite/delete the file
     for method in ("update", "set", "delete"):
-        marker = f"# ProxmoxCrack: skip subscription {method}"
-        if marker in src:
+        marker_suffix = f"skip subscription {method}"
+        marker = f"# jewmox-install: {marker_suffix}"
+        if _has_marker(src, marker_suffix):
             continue
         m = re.search(
             r"(?s)name\s*=>\s*'" + method + r"'.*?code\s*=>\s*sub\s*\{\s*\r?\n"
@@ -1051,7 +1089,7 @@ def patch_subscription_source(src: str, pve_major: int) -> Tuple[str, List[str]]
 
 
 def validate_perl_source(path: Path, content: str) -> Tuple[bool, str]:
-    tmpdir = tempfile.mkdtemp(prefix="proxmoxcrack-perl-")
+    tmpdir = tempfile.mkdtemp(prefix="jewmox-install-perl-")
     try:
         candidate = Path(tmpdir) / "Subscription.pm"
         candidate.write_text(content, encoding="utf-8")
@@ -1137,7 +1175,7 @@ print JSON::PP->new->canonical->encode($r);
 def write_fake_subscription_via_perl(app: "App", target: Path) -> Tuple[bool, str]:
     info = app.subscription_dict()
     info["checktime"] = int(time.time())
-    tmpdir = tempfile.mkdtemp(prefix="proxmoxcrack-sub-", dir=str(app.state.state_dir if app.state.state_dir.exists() else Path("/tmp")))
+    tmpdir = tempfile.mkdtemp(prefix="jewmox-install-sub-", dir=str(app.state.state_dir if app.state.state_dir.exists() else Path("/tmp")))
     try:
         os.chmod(tmpdir, 0o700)
         auth_tmp = Path(tmpdir) / "auth.conf"
@@ -1257,8 +1295,9 @@ def patch_ui_nag_file(app: "App", path: Path) -> Tuple[bool, str]:
     if not path.exists():
         return False, "missing"
     src = path.read_text(encoding="utf-8", errors="replace")
-    marker = "ProxmoxCrack: bypass subscription nag"
-    if marker in src:
+    marker_suffix = "bypass subscription nag"
+    marker = f"jewmox-install: {marker_suffix}"
+    if _has_marker(src, marker_suffix):
         app.state.adopt(path)
         return False, "already patched"
     pat = re.compile(
@@ -1629,7 +1668,7 @@ def ensure_pve_free_repo(app: "App", codename: str) -> Tuple[bool, str]:
         opt = f"[signed-by={keyring}] " if keyring else ""
         target = APT_DIR / "pve-no-subscription.list"
         content = (
-            "# Proxmox VE free no-subscription repository (added by proxmoxcrack.py)\n"
+            "# Proxmox VE free no-subscription repository (added by jewmox-install.py)\n"
             f"deb {opt}https://download.proxmox.com/debian/pve {codename} pve-no-subscription\n"
         )
     changed = app.state.write_text(target, content, mode=0o644)
@@ -1714,7 +1753,7 @@ def configure_ceph_repos(app: "App", codename: str) -> Tuple[bool, str]:
         if uses_deb822(codename):
             target = APT_DIR / f"ceph-{rel}-no-subscription.sources"
             content = (
-                f"# Proxmox Ceph {rel} free no-subscription repository (proxmoxcrack)\n"
+                f"# Proxmox Ceph {rel} free no-subscription repository (jewmox-install)\n"
                 "Types: deb\n"
                 f"URIs: https://download.proxmox.com/debian/ceph-{rel}\n"
                 f"Suites: {codename}\n"
@@ -1725,7 +1764,7 @@ def configure_ceph_repos(app: "App", codename: str) -> Tuple[bool, str]:
             opt = f"[signed-by={keyring}] " if keyring else ""
             target = APT_DIR / f"ceph-{rel}-no-subscription.list"
             content = (
-                f"# Proxmox Ceph {rel} free no-subscription repository (proxmoxcrack)\n"
+                f"# Proxmox Ceph {rel} free no-subscription repository (jewmox-install)\n"
                 f"deb {opt}https://download.proxmox.com/debian/ceph-{rel} {codename} no-subscription\n"
             )
         if app.state.write_text(target, content, mode=0o644):
@@ -1912,7 +1951,7 @@ def module_persistence(app: "App") -> TaskResult:
                 old_text = SELF_DEST.read_bytes()[:4096]
             except OSError:
                 pass
-        assume_created = SELF_DEST.exists() and b"proxmoxcrack" in old_text.lower()
+        assume_created = SELF_DEST.exists() and b"jewmox-install" in old_text.lower()
         if SELF_DEST.exists() and not assume_created and str(SELF_DEST) not in app.state.manifest.get("files", {}):
             app.state.adopt(SELF_DEST)
         if app.state.write_bytes(SELF_DEST, data, mode=0o755, assume_created=assume_created):
@@ -1924,7 +1963,7 @@ def module_persistence(app: "App") -> TaskResult:
     assume_created = False
     if APT_HOOK.exists() and str(APT_HOOK) not in app.state.manifest.get("files", {}):
         try:
-            assume_created = b"proxmoxcrack" in APT_HOOK.read_bytes()[:2048].lower()
+            assume_created = b"jewmox-install" in APT_HOOK.read_bytes()[:2048].lower()
         except OSError:
             pass
     if app.state.write_text(APT_HOOK, hook_content, mode=0o644, assume_created=assume_created):
@@ -1974,6 +2013,7 @@ def restart_services(app: "App") -> bool:
 def cleanup_legacy_tooling(app: "App") -> List[str]:
     removed: List[str] = []
     targets: List[Path] = [LEGACY_HOOK] + LEGACY_FILES
+    manifest_changed = False
     for path in targets:
         if path.exists():
             if app.cfg.dry_run:
@@ -1981,6 +2021,11 @@ def cleanup_legacy_tooling(app: "App") -> List[str]:
                 removed.append(str(path))
             elif app.state.delete(path):
                 removed.append(str(path))
+        if str(path) in app.state.manifest.get("files", {}):
+            app.state.manifest["files"].pop(str(path), None)
+            manifest_changed = True
+    if manifest_changed and not app.cfg.dry_run:
+        app.state.save_manifest()
     if LEGACY_ASSET_DIR.exists():
         if app.cfg.dry_run:
             app.log.info(f"[dry-run] would remove legacy {LEGACY_ASSET_DIR}")
@@ -2152,7 +2197,10 @@ print JSON::PP->new->canonical->encode($i);
     if app.cfg.ui_nag:
         pwt = PWT_JS.read_text(encoding="utf-8", errors="replace") if PWT_JS.exists() else ""
         min_pwt = PWT_MIN_JS.read_text(encoding="utf-8", errors="replace") if PWT_MIN_JS.exists() else ""
-        nag_ok = "ProxmoxCrack: bypass subscription nag" in pwt
+        nag_ok = (
+            "jewmox-install: bypass subscription nag" in pwt
+            or "ProxmoxCrack: bypass subscription nag" in pwt
+        )
         if not nag_ok:
             checks.append(CheckResult("Web UI nag bypass", "FAIL", "marker missing in proxmoxlib.js"))
         else:
@@ -2359,18 +2407,18 @@ def build_summary_lines(results: Sequence[TaskResult]) -> List[str]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="proxmoxcrack.py",
+        prog="jewmox-install.py",
         description="Unlock Proxmox VE enterprise subscription features for free, "
                     "auto-configure official free repositories and rebrand to JewMOX.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            "  sudo python3 proxmoxcrack.py\n"
-            "  sudo python3 proxmoxcrack.py --dry-run\n"
-            "  sudo python3 proxmoxcrack.py --check\n"
-            "  sudo python3 proxmoxcrack.py --no-rebrand --no-apt-update\n"
-            "  sudo python3 proxmoxcrack.py --restore\n"
-            "  sudo python3 proxmoxcrack.py --uninstall\n"
+            "  sudo python3 jewmox-install.py\n"
+            "  sudo python3 jewmox-install.py --dry-run\n"
+            "  sudo python3 jewmox-install.py --check\n"
+            "  sudo python3 jewmox-install.py --no-rebrand --no-apt-update\n"
+            "  sudo python3 jewmox-install.py --restore\n"
+            "  sudo python3 jewmox-install.py --uninstall\n"
         ),
     )
     parser.add_argument("--dry-run", action="store_true", help="plan changes without modifying the host")
@@ -2404,7 +2452,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="keep changes even if verification or apt update fails")
     parser.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-elevate", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--version", action="version", version=f"proxmoxcrack {VERSION}")
+    parser.add_argument("--version", action="version", version=f"jewmox-install {VERSION}")
     args = parser.parse_args(argv)
 
     cfg = Config(
@@ -2476,7 +2524,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             app.log.error(str(exc))
             return 1
         try:
-            app.log.step("Uninstalling proxmoxcrack" if cfg.uninstall else "Restoring Proxmox originals")
+            app.log.step("Uninstalling jewmox-install" if cfg.uninstall else "Restoring Proxmox originals")
             restored, failures = app.state.restore_all(uninstall=cfg.uninstall)
             cleanup_legacy_tooling(app)
             if failures:
@@ -2501,7 +2549,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Check-only mode
     if cfg.check_only:
-        app.log.step(f"proxmoxcrack {VERSION} --check ({app.pve_version}, {app.codename})")
+        app.log.step(f"jewmox-install {VERSION} --check ({app.pve_version}, {app.codename})")
         checks = verify_all(app, None)
         print_check_table(app.log, checks)
         failed = [c for c in checks if c.status == "FAIL"]
@@ -2521,7 +2569,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     try:
-        app.log.step(f"proxmoxcrack {VERSION} - PVE {app.pve_major or '?'} / {app.codename} / {app.arch} / node {app.node}")
+        app.log.step(f"jewmox-install {VERSION} - PVE {app.pve_major or '?'} / {app.codename} / {app.arch} / node {app.node}")
         if cfg.dry_run:
             app.log.info("dry-run mode: no files will be modified, no services restarted")
 
