@@ -23,6 +23,14 @@ Usage:
   sudo python3 jewmox-install.py --check
   sudo python3 jewmox-install.py --restore
   sudo python3 jewmox-install.py --uninstall
+
+Support (optional, uses your own NVIDIA API key):
+  sudo python3 jewmox-install.py support config --set-key
+  sudo python3 jewmox-install.py support new "Subject" "Description"
+  sudo python3 jewmox-install.py support list
+  sudo python3 jewmox-install.py support show 1
+  sudo python3 jewmox-install.py support reply 1 "Message"
+  sudo python3 jewmox-install.py support portal
 """
 
 from __future__ import annotations
@@ -31,6 +39,7 @@ import argparse
 import base64
 import fcntl
 import hashlib
+import html
 import json
 import os
 import re
@@ -41,6 +50,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,7 +61,7 @@ from urllib.parse import urlsplit
 # --------------------------------------------------------------------------- #
 #  Constants
 # --------------------------------------------------------------------------- #
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 SCHEMA_VERSION = 2
 
 SUB_PM = Path("/usr/share/perl5/PVE/API2/Subscription.pm")
@@ -136,6 +147,7 @@ class Config:
     pve_repo: bool = True
     ceph_repos: bool = True
     apt_update: bool = True
+    support_ui: bool = True
     install_hook: bool = True
     restart: bool = True
     verify: bool = True
@@ -1364,9 +1376,9 @@ def uses_deb822(codename: str) -> bool:
 
 def find_keyring(codename: str) -> Optional[str]:
     candidates: List[Path] = [
+        Path("/usr/share/keyrings/proxmox-archive-keyring.gpg"),
         Path(f"/usr/share/keyrings/proxmox-release-{codename}.gpg"),
         Path(f"/etc/apt/trusted.gpg.d/proxmox-release-{codename}.gpg"),
-        Path("/usr/share/keyrings/proxmox-archive-keyring.gpg"),
     ]
     for path in all_apt_source_files():
         try:
@@ -1728,17 +1740,69 @@ def configure_ceph_repos(app: "App", codename: str) -> Tuple[bool, str]:
     supported = CEPH_BY_CODENAME.get(codename)
     notes: List[str] = []
     changed = False
+
     for rel in sorted(releases):
         if supported is not None and rel not in supported:
-            app.log.warn(f"ceph-{rel} has no {codename} repo (supported: {', '.join(sorted(supported))}); disabling enterprise and skipping free repo")
+            app.log.warn(
+                f"ceph-{rel} has no {codename} repo (supported: {', '.join(sorted(supported))}); "
+                "disabling enterprise and skipping free repo"
+            )
             if disable_repo(app, f"enterprise.proxmox.com/debian/ceph-{rel}"):
                 changed = True
             continue
+
         if disable_repo(app, f"enterprise.proxmox.com/debian/ceph-{rel}"):
             changed = True
             notes.append(f"disabled enterprise ceph-{rel}")
+
         host = f"download.proxmox.com/debian/ceph-{rel}"
         keyring = find_keyring(codename)
+        if keyring is None:
+            app.log.warn("no Proxmox keyring found; Ceph repo will be added without Signed-By")
+
+        if uses_deb822(codename) and len(releases) == 1:
+            # PVE's pveceph writes /etc/apt/sources.list.d/ceph.sources. Keep the
+            # same canonical file so pveceph and this script never create two
+            # stanzas for the same URI with conflicting Signed-By values.
+            target = APT_DIR / "ceph.sources"
+            content = (
+                "Types: deb\n"
+                f"URIs: https://download.proxmox.com/debian/ceph-{rel}\n"
+                f"Suites: {codename}\n"
+                "Components: no-subscription\n"
+                + (f"Signed-By: {keyring}\n" if keyring else "")
+            )
+            if app.state.write_text(target, content, mode=0o644):
+                changed = True
+                notes.append(f"configured free ceph-{rel} repo in ceph.sources")
+            else:
+                app.state.adopt(target)
+                notes.append(f"ceph-{rel} free repo already configured")
+
+            for dup in (
+                APT_DIR / f"ceph-{rel}-no-subscription.sources",
+                APT_DIR / "ceph-no-subscription.sources",
+            ):
+                if dup == target or not dup.exists():
+                    continue
+                try:
+                    dup_text = dup.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    dup_text = ""
+                known = "jewmox-install" in dup_text or str(dup) in app.state.manifest.get("files", {})
+                if known:
+                    if app.cfg.dry_run:
+                        app.log.info(f"[dry-run] would remove duplicate repo file {dup}")
+                        changed = True
+                    else:
+                        if app.state.delete(dup):
+                            changed = True
+                            notes.append(f"removed duplicate {dup.name}")
+                        if str(dup) in app.state.manifest.get("files", {}):
+                            app.state.manifest["files"].pop(str(dup), None)
+                            app.state.save_manifest()
+            continue
+
         if repo_enabled(host, "no-subscription", codename):
             if repair_repo(app, host, "no-subscription", codename, keyring):
                 changed = True
@@ -1746,10 +1810,12 @@ def configure_ceph_repos(app: "App", codename: str) -> Tuple[bool, str]:
             else:
                 notes.append(f"ceph-{rel} free repo already enabled")
             continue
+
         if repair_repo(app, host, "no-subscription", codename, keyring):
             changed = True
             notes.append(f"updated ceph-{rel} free repo")
             continue
+
         if uses_deb822(codename):
             target = APT_DIR / f"ceph-{rel}-no-subscription.sources"
             content = (
@@ -1770,6 +1836,7 @@ def configure_ceph_repos(app: "App", codename: str) -> Tuple[bool, str]:
         if app.state.write_text(target, content, mode=0o644):
             changed = True
             notes.append(f"enabled free ceph-{rel} repo")
+
     return changed, "; ".join(notes) or "unchanged"
 
 
@@ -1830,6 +1897,1356 @@ def module_repos_ceph(app: "App") -> TaskResult:
     if "nothing to switch" in msg:
         status = "SKIPPED"
     return TaskResult("repos_ceph", "Ceph repositories", status, msg, changed=changed)
+
+
+
+def module_ceph_defaults(app: "App") -> TaskResult:
+    if not app.cfg.repos or not app.cfg.ceph_repos:
+        return TaskResult("ceph_defaults", "Ceph repo defaults", "SKIPPED", "disabled by option")
+    changed = False
+    notes: List[str] = []
+    failed = False
+    pveceph = Path("/usr/share/perl5/PVE/CLI/pveceph.pm")
+    if pveceph.exists():
+        try:
+            src = pveceph.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return TaskResult("ceph_defaults", "Ceph repo defaults", "FAILED", str(exc))
+        new = re.sub(
+            r"(repository\s*=>\s*\{.*?default\s*=>\s*)'enterprise'",
+            r"\1'no-subscription'",
+            src,
+            count=1,
+            flags=re.S,
+        )
+        old_repo = "my $repo = $param->{'repository'} // 'enterprise';"
+        new_repo = (
+            "my $repo = $param->{'repository'} // 'no-subscription';\n"
+            "        $repo = 'no-subscription' if $repo eq 'enterprise';"
+        )
+        new = new.replace(old_repo, new_repo)
+        new = new.replace("http://download.proxmox.com", "https://download.proxmox.com")
+        if new != src:
+            ok_syntax, output = validate_perl_source(pveceph, new)
+            if not ok_syntax:
+                failed = True
+                notes.append("pveceph.pm perl -c failed: " + output[:200])
+            elif app.state.write_text(pveceph, new):
+                changed = True
+                notes.append("pveceph CLI defaults to no-subscription")
+        else:
+            app.state.adopt(pveceph)
+    if PVE_JS.exists():
+        try:
+            src = PVE_JS.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            src = ""
+        if src:
+            new = src.replace("cephRepo: 'enterprise',", "cephRepo: 'no-subscription',")
+            new = re.sub(
+                r"(id:\s*'repoSelector'.*?value:\s*)'enterprise'",
+                r"\1'no-subscription'",
+                new,
+                count=1,
+                flags=re.S,
+            )
+            if new != src and app.state.write_text(PVE_JS, new):
+                changed = True
+                notes.append("Ceph install wizard defaults to no-subscription")
+            elif new == src:
+                app.state.adopt(PVE_JS)
+    if failed:
+        return TaskResult("ceph_defaults", "Ceph repo defaults", "FAILED", "; ".join(notes))
+    if app.cfg.dry_run and changed:
+        status = "PLANNED"
+    else:
+        status = "APPLIED" if changed else "UNCHANGED"
+    return TaskResult(
+        "ceph_defaults", "Ceph repo defaults", status,
+        "; ".join(notes) if notes else "already defaults to no-subscription",
+        changed=changed,
+    )
+
+
+
+# --------------------------------------------------------------------------- #
+#  Proxmox UI + API integration for JewMOX Support
+# --------------------------------------------------------------------------- #
+JEWMOX_SUPPORT_PERL = r"""package PVE::API2::JewMOX;
+
+use strict;
+use warnings;
+
+use JSON;
+use PVE::Tools;
+use PVE::Exception qw(raise_param_exc);
+use base qw(PVE::RESTHandler);
+
+my $PYTHON = '/usr/bin/python3';
+my $SCRIPT = '/usr/local/sbin/jewmox-install.py';
+
+sub call_python {
+    my ($req, $timeout) = @_;
+    my $input = encode_json($req);
+    my ($out, $err) = ('', '');
+    my $ok = eval {
+        PVE::Tools::run_command(
+            [$PYTHON, $SCRIPT, 'support', 'api'],
+            input => $input,
+            outfunc => sub { $out .= $_[0] . "\n"; },
+            errfunc => sub { $err .= $_[0] . "\n"; },
+            timeout => $timeout || 180,
+            noerr => 1,
+        );
+        1;
+    };
+    if (!$ok) {
+        my $msg = $@ || $err || 'unknown error';
+        $msg =~ s/\s+$//;
+        die "support backend failed: $msg\n";
+    }
+    my $res = eval { decode_json($out) };
+    if (!$res || ref($res) ne 'HASH') {
+        my $snippet = substr($out, 0, 200);
+        $snippet =~ s/\s+/ /g;
+        die "support backend invalid response: $snippet\n";
+    }
+    if (!$res->{ok}) {
+        my $errmsg = $res->{error} // 'unknown error';
+        die "$errmsg\n";
+    }
+    return $res;
+}
+
+__PACKAGE__->register_method({
+    name => 'support_config_get',
+    path => 'support/config',
+    method => 'GET',
+    permissions => { check => ['perm', '/', ['Sys.Audit']] },
+    description => "Get JewMOX support configuration.",
+    parameters => { additionalProperties => 0, properties => {} },
+    returns => { type => 'object' },
+    code => sub {
+        my ($param) = @_;
+        my $res = call_python({ action => 'config_get' }, 30);
+        return $res->{config};
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'support_config_set',
+    path => 'support/config',
+    method => 'POST',
+    permissions => { check => ['perm', '/', ['Sys.Modify']] },
+    description => "Update JewMOX support configuration.",
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            key => { type => 'string', optional => 1, maxLength => 512 },
+            clear_key => { type => 'boolean', optional => 1 },
+            model => { type => 'string', optional => 1, maxLength => 256 },
+            base_url => { type => 'string', optional => 1, maxLength => 512 },
+            tier => { type => 'string', optional => 1, maxLength => 64 },
+            temperature => { type => 'number', optional => 1 },
+            max_tokens => { type => 'integer', optional => 1, minimum => 64, maximum => 32768 },
+        },
+    },
+    returns => { type => 'object' },
+    code => sub {
+        my ($param) = @_;
+        my %req = (action => 'config_set');
+        for my $k (qw(key clear_key model base_url tier temperature max_tokens)) {
+            $req{$k} = $param->{$k} if defined($param->{$k});
+        }
+        my $res = call_python(\%req, 30);
+        return $res->{config};
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'support_tickets_list',
+    path => 'support/tickets',
+    method => 'GET',
+    permissions => { check => ['perm', '/', ['Sys.Audit']] },
+    description => "List JewMOX support tickets.",
+    parameters => { additionalProperties => 0, properties => {} },
+    returns => { type => 'array', items => { type => 'object' } },
+    code => sub {
+        my ($param) = @_;
+        my $res = call_python({ action => 'tickets_list' }, 30);
+        return $res->{tickets} || [];
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'support_ticket_show',
+    path => 'support/tickets/{id}',
+    method => 'GET',
+    permissions => { check => ['perm', '/', ['Sys.Audit']] },
+    description => "Show a JewMOX support ticket.",
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            id => { type => 'integer', minimum => 1 },
+        },
+    },
+    returns => { type => 'object' },
+    code => sub {
+        my ($param) = @_;
+        my $res = call_python({ action => 'ticket_show', id => int($param->{id}) }, 30);
+        return $res->{ticket};
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'support_ticket_new',
+    path => 'support/tickets',
+    method => 'POST',
+    permissions => { check => ['perm', '/', ['Sys.Modify']] },
+    description => "Create a JewMOX support ticket and get an AI reply.",
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            subject => { type => 'string', maxLength => 200 },
+            description => { type => 'string', maxLength => 8192 },
+            priority => {
+                type => 'string',
+                enum => ['low', 'normal', 'high', 'urgent'],
+                optional => 1,
+                default => 'normal',
+            },
+            category => {
+                type => 'string',
+                enum => ['general', 'pve', 'ceph', 'storage', 'network', 'vm', 'container'],
+                optional => 1,
+                default => 'general',
+            },
+            stream => { type => 'boolean', optional => 1 },
+        },
+    },
+    returns => { type => 'object' },
+    code => sub {
+        my ($param) = @_;
+        my $res = call_python({
+            action => 'ticket_new',
+            subject => $param->{subject},
+            description => $param->{description},
+            priority => $param->{priority} // 'normal',
+            category => $param->{category} // 'general',
+            stream => $param->{stream} ? 1 : 0,
+        }, 180);
+        return {
+            ticket => $res->{ticket},
+            ai_error => $res->{ai_error},
+            job_id => $res->{job_id},
+        };
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'support_ticket_reply',
+    path => 'support/tickets/{id}/reply',
+    method => 'POST',
+    permissions => { check => ['perm', '/', ['Sys.Modify']] },
+    description => "Reply to a JewMOX support ticket and get an AI response.",
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            id => { type => 'integer', minimum => 1 },
+            message => { type => 'string', maxLength => 8192 },
+            stream => { type => 'boolean', optional => 1 },
+        },
+    },
+    returns => { type => 'object' },
+    code => sub {
+        my ($param) = @_;
+        my $res = call_python({
+            action => 'ticket_reply',
+            id => int($param->{id}),
+            message => $param->{message},
+            stream => $param->{stream} ? 1 : 0,
+        }, 180);
+        return {
+            ticket => $res->{ticket},
+            ai_error => $res->{ai_error},
+            job_id => $res->{job_id},
+        };
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'support_ticket_close',
+    path => 'support/tickets/{id}/close',
+    method => 'POST',
+    permissions => { check => ['perm', '/', ['Sys.Modify']] },
+    description => "Close a JewMOX support ticket.",
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            id => { type => 'integer', minimum => 1 },
+            note => { type => 'string', optional => 1, maxLength => 1024 },
+        },
+    },
+    returns => { type => 'object' },
+    code => sub {
+        my ($param) = @_;
+        my %req = (action => 'ticket_close', id => int($param->{id}));
+        $req{note} = $param->{note} if defined($param->{note});
+        my $res = call_python(\%req, 30);
+        return { ticket => $res->{ticket} };
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'support_ticket_reopen',
+    path => 'support/tickets/{id}/reopen',
+    method => 'POST',
+    permissions => { check => ['perm', '/', ['Sys.Modify']] },
+    description => "Reopen a JewMOX support ticket.",
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            id => { type => 'integer', minimum => 1 },
+        },
+    },
+    returns => { type => 'object' },
+    code => sub {
+        my ($param) = @_;
+        my $res = call_python({ action => 'ticket_reopen', id => int($param->{id}) }, 30);
+        return { ticket => $res->{ticket} };
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'support_ticket_delete',
+    path => 'support/tickets/{id}',
+    method => 'DELETE',
+    permissions => { check => ['perm', '/', ['Sys.Modify']] },
+    description => "Delete a JewMOX support ticket.",
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            id => { type => 'integer', minimum => 1 },
+        },
+    },
+    returns => { type => 'null' },
+    code => sub {
+        my ($param) = @_;
+        call_python({ action => 'ticket_delete', id => int($param->{id}) }, 30);
+        return undef;
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'support_chat',
+    path => 'support/chat',
+    method => 'POST',
+    permissions => { check => ['perm', '/', ['Sys.Modify']] },
+    description => "Ask JewMOX AI support a quick question.",
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            message => { type => 'string', maxLength => 8192 },
+        },
+    },
+    returns => { type => 'object' },
+    code => sub {
+        my ($param) = @_;
+        my $res = call_python({
+            action => 'chat',
+            message => $param->{message},
+        }, 180);
+        return {
+            reply => $res->{reply},
+            ai_error => $res->{ai_error},
+        };
+    },
+});
+
+__PACKAGE__->register_method({
+    name => 'support_job_poll',
+    path => 'support/jobs/{job_id}',
+    method => 'GET',
+    permissions => { check => ['perm', '/', ['Sys.Audit']] },
+    description => "Poll a streaming JewMOX support job.",
+    parameters => {
+        additionalProperties => 0,
+        properties => {
+            job_id => { type => 'string', pattern => '[a-f0-9]{32}' },
+        },
+    },
+    returns => { type => 'object' },
+    code => sub {
+        my ($param) = @_;
+        my $res = call_python({ action => 'job_poll', job_id => $param->{job_id} }, 30);
+        return {
+            job => $res->{job},
+            ticket => $res->{ticket},
+        };
+    },
+});
+
+1;
+"""
+
+JEWMOX_SUPPORT_JS = r"""/* jewmox-install: support ui start */
+(function () {
+    if (Ext.ClassManager.get('JewMOX.SupportPanel')) {
+        return;
+    }
+
+    var esc = function (value) {
+        return Ext.util.Format.htmlEncode(
+            value === undefined || value === null ? '' : String(value),
+        );
+    };
+
+    var cssInstalled = false;
+    var installCss = function () {
+        if (cssInstalled) {
+            return;
+        }
+        cssInstalled = true;
+        var css = [
+            '.jmx-support .msg-row { display:flex; margin:0 0 12px 0; }',
+            '.jmx-support .msg-row.user { justify-content:flex-end; }',
+            '.jmx-support .msg-row.assistant { justify-content:flex-start; }',
+            '.jmx-support .msg-bubble { max-width:84%; border:1px solid rgba(128,128,128,0.28); border-radius:12px; padding:9px 12px; overflow-wrap:anywhere; }',
+            '.jmx-support .msg-user { background:rgba(59,130,246,0.12); }',
+            '.jmx-support .msg-assistant { background:rgba(128,128,128,0.10); }',
+            '.jmx-support .msg-head { font-size:11px; margin-bottom:4px; opacity:0.8; }',
+            '.jmx-support .msg-body { margin:0; color:inherit; line-height:1.45; }',
+            '.jmx-support .msg-body p { margin:0 0 6px 0; }',
+            '.jmx-support .msg-body ul, .jmx-support .msg-body ol { margin:4px 0 6px 0; padding-left:20px; }',
+            '.jmx-support .msg-body li { margin:2px 0; }',
+            '.jmx-support .msg-body a { color:#4b8bf5; }',
+            '.jmx-support .jmx-h1 { font-size:15px; font-weight:600; margin:6px 0 4px; }',
+            '.jmx-support .jmx-h2 { font-size:14px; font-weight:600; margin:6px 0 4px; }',
+            '.jmx-support .jmx-h3 { font-size:13px; font-weight:600; margin:6px 0 4px; }',
+            '.jmx-support .jmx-code-wrap { margin:6px 0; border-radius:7px; overflow:hidden; border:1px solid rgba(128,128,128,0.3); }',
+            '.jmx-support .jmx-code-lang { font-size:10px; text-transform:uppercase; padding:2px 8px; background:rgba(128,128,128,0.12); opacity:0.8; }',
+            '.jmx-support .jmx-code { margin:0; padding:9px 10px; overflow-x:auto; background:rgba(128,128,128,0.08); font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; line-height:1.5; white-space:pre; }',
+            '.jmx-support .jmx-inline-code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; padding:1px 4px; border-radius:4px; background:rgba(128,128,128,0.16); }',
+            '.jmx-support .msg-empty { opacity:0.65; padding:24px 8px; text-align:center; }',
+            '.jmx-support .jmx-typing { display:inline-flex; align-items:center; gap:4px; padding:4px 0; }',
+            '.jmx-support .jmx-dot { width:6px; height:6px; border-radius:50%; background:currentColor; opacity:0.3; animation:jmx-pulse 1.2s infinite ease-in-out; }',
+            '.jmx-support .jmx-dot:nth-child(2) { animation-delay:0.2s; }',
+            '.jmx-support .jmx-dot:nth-child(3) { animation-delay:0.4s; }',
+            '@keyframes jmx-pulse { 0%,80%,100% { opacity:0.25; } 40% { opacity:1; } }',
+        ].join('\n');
+        Ext.util.CSS.createStyleSheet(css, 'jmx-support-css');
+    };
+
+    var api = function (opts) {
+        opts.timeout = opts.timeout || 180000;
+        var waitText = opts.waitText;
+        delete opts.waitText;
+        if (waitText) {
+            var origSuccess = opts.success;
+            var origFailure = opts.failure;
+            Ext.Msg.wait(waitText, 'JewMOX Support');
+            opts.success = function (response) {
+                Ext.Msg.hide();
+                if (origSuccess) {
+                    origSuccess(response);
+                }
+            };
+            opts.failure = function (response) {
+                Ext.Msg.hide();
+                if (origFailure) {
+                    origFailure(response);
+                }
+            };
+        }
+        Proxmox.Utils.API2Request(opts);
+    };
+
+    var fmtTime = function (value) {
+        if (!value) {
+            return '';
+        }
+        try {
+            var d = new Date(value);
+            if (isNaN(d.getTime())) {
+                return String(value);
+            }
+            var time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            var now = new Date();
+            if (d.toDateString() === now.toDateString()) {
+                return time;
+            }
+            return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + time;
+        } catch (e) {
+            return String(value);
+        }
+    };
+
+    var renderMarkdown = function (text) {
+        if (!text) {
+            return '';
+        }
+        var codeBlocks = [];
+        var inlineCodes = [];
+        var s = esc(String(text).replace(/\r\n/g, '\n'));
+        s = s.replace(/```([A-Za-z0-9_+-]*)[ \t]*\n?([\s\S]*?)```/g, function (m, lang, code) {
+            var idx = codeBlocks.length;
+            var clean = code.replace(/^\n+|\n+$/g, '');
+            var label = lang ? '<div class="jmx-code-lang">' + esc(lang) + '</div>' : '';
+            codeBlocks.push(
+                '<div class="jmx-code-wrap">' +
+                    label +
+                    '<pre class="jmx-code"><code>' +
+                    clean +
+                    '</code></pre></div>',
+            );
+            return '\n@@JMXCODE' + idx + '@@\n';
+        });
+        s = s.replace(/`([^`\n]+)`/g, function (m, code) {
+            var idx = inlineCodes.length;
+            inlineCodes.push('<code class="jmx-inline-code">' + code + '</code>');
+            return '@@JMXINLINE' + idx + '@@';
+        });
+        s = s.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+        s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>');
+        s = s.replace(
+            /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+            '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
+        );
+        s = s.replace(/^###\s+(.+)$/gm, '<div class="jmx-h3">$1</div>');
+        s = s.replace(/^##\s+(.+)$/gm, '<div class="jmx-h2">$1</div>');
+        s = s.replace(/^#\s+(.+)$/gm, '<div class="jmx-h1">$1</div>');
+        var lines = s.split('\n');
+        var out = [];
+        var listType = null;
+        var closeList = function () {
+            if (listType) {
+                out.push(listType === 'ul' ? '</ul>' : '</ol>');
+                listType = null;
+            }
+        };
+        lines.forEach(function (line) {
+            var mUl = line.match(/^\s*[-*]\s+(.*)$/);
+            var mOl = line.match(/^\s*\d+\.\s+(.*)$/);
+            if (mUl || mOl) {
+                var type = mUl ? 'ul' : 'ol';
+                if (listType !== type) {
+                    closeList();
+                    out.push(type === 'ul' ? '<ul>' : '<ol>');
+                    listType = type;
+                }
+                out.push('<li>' + (mUl ? mUl[1] : mOl[1]) + '</li>');
+                return;
+            }
+            closeList();
+            var cm = line.match(/^@@JMXCODE(\d+)@@$/);
+            if (cm) {
+                out.push(codeBlocks[parseInt(cm[1], 10)]);
+                return;
+            }
+            if (/^<div class="jmx-h[123]">/.test(line)) {
+                out.push(line);
+                return;
+            }
+            if (line.trim() === '') {
+                out.push('<div style="height:6px"></div>');
+                return;
+            }
+            out.push('<p>' + line + '</p>');
+        });
+        closeList();
+        var result = out.join('');
+        result = result.replace(/@@JMXCODE(\d+)@@/g, function (m, i) {
+            return codeBlocks[parseInt(i, 10)];
+        });
+        result = result.replace(/@@JMXINLINE(\d+)@@/g, function (m, i) {
+            return inlineCodes[parseInt(i, 10)];
+        });
+        return result;
+    };
+
+    var renderMessages = function (messages, stream) {
+        var html = [];
+        if ((!messages || !messages.length) && !stream) {
+            return '<div class="msg-empty">Ask JewMOX Support anything.</div>';
+        }
+        (messages || []).forEach(function (m) {
+            var isUser = m.role === 'user';
+            html.push(
+                '<div class="msg-row ' +
+                    (isUser ? 'user' : 'assistant') +
+                    '"><div class="msg-bubble ' +
+                    (isUser ? 'msg-user' : 'msg-assistant') +
+                    '"><div class="msg-head"><b>' +
+                    esc(m.author) +
+                    '</b> ' +
+                    esc(fmtTime(m.created_at)) +
+                    '</div><div class="msg-body">' +
+                    renderMarkdown(m.body) +
+                    '</div></div></div>',
+            );
+        });
+        if (stream) {
+            var body = '';
+            if (stream.error) {
+                body =
+                    (stream.text ? renderMarkdown(stream.text) : '') +
+                    '<p style="color:#c0392b">AI error: ' +
+                    esc(stream.error) +
+                    '</p>';
+            } else if (stream.text) {
+                body = renderMarkdown(stream.text);
+            } else {
+                body =
+                    '<span class="jmx-typing"><span class="jmx-dot"></span>' +
+                    '<span class="jmx-dot"></span><span class="jmx-dot"></span></span>';
+            }
+            html.push(
+                '<div class="msg-row assistant"><div class="msg-bubble msg-assistant">' +
+                    '<div class="msg-head"><b>JewMOX Support</b></div>' +
+                    '<div class="msg-body">' +
+                    body +
+                    '</div></div></div>',
+            );
+        }
+        return html.join('');
+    };
+
+    Ext.define('JewMOX.SupportPanel', {
+        extend: 'Ext.panel.Panel',
+        alias: 'widget.jewmoxSupportPanel',
+        cls: 'jmx-support',
+        border: false,
+        padding: 10,
+        layout: { type: 'vbox', align: 'stretch' },
+        minHeight: 380,
+
+        initComponent: function () {
+            var me = this;
+            installCss();
+            me.currentTicketId = null;
+            me.currentTicket = null;
+            me.configData = null;
+            me.streaming = null;
+            me.jobToken = 0;
+            me.pollTimer = null;
+
+            me.statusText = Ext.create('Ext.Component', {
+                html: '',
+                hidden: true,
+                margin: '0 0 8 0',
+            });
+
+            me.ticketStore = Ext.create('Ext.data.Store', {
+                fields: ['id', 'subject', 'status', 'updated_at'],
+                data: [],
+            });
+
+            me.detailTitle = Ext.create('Ext.Component', {
+                html: '<b>New conversation</b>',
+                margin: '8 0 6 0',
+            });
+
+            me.messages = Ext.create('Ext.Component', {
+                html: renderMessages([], null),
+                autoScroll: true,
+                flex: 1,
+                minHeight: 180,
+            });
+
+            me.replyField = Ext.create('Ext.form.field.TextArea', {
+                emptyText: 'Type your message...',
+                height: 70,
+                flex: 1,
+                minWidth: 0,
+                listeners: {
+                    specialkey: function (field, e) {
+                        if (e.getKey() === e.ENTER && !e.shiftKey) {
+                            e.preventDefault();
+                            me.sendMessage();
+                        }
+                    },
+                },
+            });
+
+            me.sendBtn = Ext.create('Ext.button.Button', {
+                text: 'Send',
+                margin: '0 0 0 8',
+                width: 80,
+                handler: function () {
+                    me.sendMessage();
+                },
+            });
+
+            me.toolbar = Ext.create('Ext.toolbar.Toolbar', {
+                margin: '0 0 8 0',
+                items: [
+                    {
+                        text: 'New Ticket',
+                        handler: function () {
+                            me.newTicket();
+                        },
+                    },
+                    {
+                        text: 'Tickets',
+                        handler: function () {
+                            me.openHistory();
+                        },
+                    },
+                    {
+                        text: 'Settings',
+                        handler: function () {
+                            me.openSettings();
+                        },
+                    },
+                ],
+            });
+
+            me.detailTitle.on('afterrender', function (c) {
+                if (c.getEl()) {
+                    c.getEl().on('contextmenu', function (e) {
+                        if (!me.currentTicketId) {
+                            return;
+                        }
+                        e.preventDefault();
+                        me.showTicketMenu(me.currentTicketId, [e.pageX, e.pageY]);
+                    });
+                }
+            });
+
+            Ext.apply(me, {
+                items: [
+                    me.statusText,
+                    me.toolbar,
+                    me.detailTitle,
+                    me.messages,
+                    {
+                        xtype: 'container',
+                        layout: { type: 'hbox', align: 'stretch' },
+                        margin: '8 0 0 0',
+                        items: [me.replyField, me.sendBtn],
+                    },
+                ],
+            });
+
+            me.callParent();
+            me.loadConfig();
+            me.refreshTickets(true);
+            me.refreshTimer = window.setInterval(function () {
+                me.autoRefresh();
+            }, 10000);
+            me.on('destroy', function () {
+                if (me.refreshTimer) {
+                    window.clearInterval(me.refreshTimer);
+                    me.refreshTimer = null;
+                }
+                if (me.pollTimer) {
+                    window.clearTimeout(me.pollTimer);
+                    me.pollTimer = null;
+                }
+            });
+        },
+
+        setBusy: function (busy) {
+            this.sendBtn.setDisabled(!!busy);
+        },
+
+        renderCurrent: function () {
+            var me = this;
+            var messages = me.currentTicket ? me.currentTicket.messages || [] : [];
+            me.messages.update(renderMessages(messages, me.streaming));
+            if (me.messages.el) {
+                me.messages.el.dom.scrollTop = me.messages.el.dom.scrollHeight;
+            }
+        },
+
+        loadConfig: function () {
+            var me = this;
+            api({
+                url: '/jewmox/support/config',
+                method: 'GET',
+                success: function (response) {
+                    var cfg = response.result.data || {};
+                    me.configData = cfg;
+                    if (cfg.key_set) {
+                        me.statusText.setHidden(true);
+                    } else {
+                        me.statusText.setHidden(false);
+                        me.statusText.update(
+                            '<div style="padding:6px 10px;border:1px solid rgba(217,154,26,0.55);border-radius:6px;color:#d99a1a">API key not set. Open Settings to add your NVIDIA key.</div>',
+                        );
+                    }
+                },
+                failure: function (response) {
+                    me.statusText.setHidden(false);
+                    me.statusText.update(
+                        '<div style="color:#c0392b">Support API error: ' +
+                            esc(response.htmlStatus || 'request failed') +
+                            '</div>',
+                    );
+                },
+            });
+        },
+
+        refreshTickets: function (silent) {
+            var me = this;
+            api({
+                url: '/jewmox/support/tickets',
+                method: 'GET',
+                success: function (response) {
+                    me.ticketStore.loadData(response.result.data || []);
+                },
+                failure: function (response) {
+                    if (!silent) {
+                        Ext.Msg.alert('Support', response.htmlStatus || 'Failed to load tickets');
+                    }
+                },
+            });
+        },
+
+        openTicket: function (id, silent) {
+            var me = this;
+            me.jobToken++;
+            if (me.pollTimer) {
+                window.clearTimeout(me.pollTimer);
+                me.pollTimer = null;
+            }
+            me.streaming = null;
+            me.setBusy(false);
+            me.currentTicketId = id;
+            api({
+                url: '/jewmox/support/tickets/' + id,
+                method: 'GET',
+                success: function (response) {
+                    me.currentTicket = response.result.data;
+                    me.renderTicket(me.currentTicket);
+                },
+                failure: function (response) {
+                    if (!silent) {
+                        Ext.Msg.alert('Support', response.htmlStatus || 'Failed to load ticket');
+                    }
+                },
+            });
+        },
+
+        deleteTicket: function (id, silent) {
+            var me = this;
+            Ext.Msg.confirm(
+                'Delete Ticket',
+                'Delete ticket #' + String(id).padStart(6, '0') + '?',
+                function (btn) {
+                    if (btn !== 'yes') {
+                        return;
+                    }
+                    api({
+                        url: '/jewmox/support/tickets/' + id,
+                        method: 'DELETE',
+                        success: function () {
+                            if (me.currentTicketId === id) {
+                                me.newTicket();
+                            }
+                            me.refreshTickets(true);
+                        },
+                        failure: function (response) {
+                            if (!silent) {
+                                Ext.Msg.alert('Support', response.htmlStatus || 'Delete failed');
+                            }
+                        },
+                    });
+                },
+            );
+        },
+
+        showTicketMenu: function (id, xy) {
+            var me = this;
+            var menu = Ext.create('Ext.menu.Menu', {
+                items: [
+                    {
+                        text: 'Open Ticket',
+                        handler: function () {
+                            me.openTicket(id);
+                        },
+                    },
+                    {
+                        text: 'Delete Ticket',
+                        iconCls: 'fa fa-trash',
+                        handler: function () {
+                            me.deleteTicket(id);
+                        },
+                    },
+                ],
+            });
+            menu.showAt(xy);
+        },
+
+        autoRefresh: function () {
+            var me = this;
+            if (me.destroyed || !me.rendered) {
+                return;
+            }
+            me.refreshTickets(true);
+            if (me.currentTicketId && !me.streaming) {
+                me.openTicket(me.currentTicketId, true);
+            }
+        },
+
+        renderTicket: function (ticket) {
+            var me = this;
+            if (!ticket) {
+                return;
+            }
+            me.currentTicketId = ticket.id;
+            me.currentTicket = ticket;
+            me.detailTitle.update(
+                '<b>' + esc(ticket.subject) + '</b>' +
+                    (ticket.status && ticket.status !== 'open'
+                        ? ' <span style="opacity:0.65">' + esc(ticket.status) + '</span>'
+                        : ''),
+            );
+            me.renderCurrent();
+        },
+
+        newTicket: function () {
+            var me = this;
+            me.jobToken++;
+            if (me.pollTimer) {
+                window.clearTimeout(me.pollTimer);
+                me.pollTimer = null;
+            }
+            me.currentTicketId = null;
+            me.currentTicket = null;
+            me.streaming = null;
+            me.setBusy(false);
+            me.detailTitle.update('<b>New conversation</b>');
+            me.replyField.setValue('');
+            me.renderCurrent();
+            me.replyField.focus();
+        },
+
+        sendMessage: function () {
+            var me = this;
+            if (me.streaming && me.streaming.active) {
+                return;
+            }
+            var text = (me.replyField.getValue() || '').trim();
+            if (!text) {
+                return;
+            }
+            me.replyField.setValue('');
+            me.streaming = null;
+            me.setBusy(true);
+            var token = ++me.jobToken;
+            var onStart = function (response) {
+                if (token !== me.jobToken) {
+                    return;
+                }
+                var data = response.result.data || {};
+                if (!data.ticket) {
+                    me.setBusy(false);
+                    return;
+                }
+                me.currentTicketId = data.ticket.id;
+                me.currentTicket = data.ticket;
+                me.renderTicket(data.ticket);
+                if (data.job_id) {
+                    me.streaming = { jobId: data.job_id, text: '', error: null, active: true };
+                    me.renderCurrent();
+                    me.pollJob(data.job_id, token);
+                } else {
+                    me.setBusy(false);
+                    if (data.ai_error) {
+                        Ext.Msg.alert('JewMOX Support AI', data.ai_error);
+                    }
+                }
+            };
+            var onFail = function (response) {
+                if (token !== me.jobToken) {
+                    return;
+                }
+                me.setBusy(false);
+                Ext.Msg.alert('Support', response.htmlStatus || 'Request failed');
+            };
+            if (!me.currentTicketId) {
+                var subject = text.split('\n')[0].slice(0, 80) || 'Support request';
+                api({
+                    url: '/jewmox/support/tickets',
+                    method: 'POST',
+                    params: { subject: subject, description: text, stream: 1 },
+                    success: onStart,
+                    failure: onFail,
+                });
+            } else {
+                api({
+                    url: '/jewmox/support/tickets/' + me.currentTicketId + '/reply',
+                    method: 'POST',
+                    params: { message: text, stream: 1 },
+                    success: onStart,
+                    failure: onFail,
+                });
+            }
+        },
+
+        pollJob: function (jobId, token) {
+            var me = this;
+            if (token !== me.jobToken) {
+                return;
+            }
+            api({
+                url: '/jewmox/support/jobs/' + jobId,
+                method: 'GET',
+                success: function (response) {
+                    if (token !== me.jobToken) {
+                        return;
+                    }
+                    var data = response.result.data || {};
+                    var job = data.job || {};
+                    if (job.status === 'running') {
+                        me.streaming = {
+                            jobId: jobId,
+                            text: job.partial || '',
+                            error: null,
+                            active: true,
+                        };
+                        me.renderCurrent();
+                        me.pollTimer = window.setTimeout(function () {
+                            me.pollJob(jobId, token);
+                        }, 350);
+                    } else if (job.status === 'done') {
+                        me.streaming = null;
+                        me.pollTimer = null;
+                        if (data.ticket) {
+                            me.currentTicket = data.ticket;
+                            me.renderTicket(data.ticket);
+                        } else {
+                            me.renderCurrent();
+                        }
+                        me.refreshTickets(true);
+                        me.setBusy(false);
+                    } else {
+                        me.streaming = {
+                            jobId: jobId,
+                            text: job.partial || '',
+                            error: job.error || 'AI error',
+                            active: false,
+                        };
+                        me.pollTimer = null;
+                        me.renderCurrent();
+                        me.setBusy(false);
+                    }
+                },
+                failure: function (response) {
+                    if (token !== me.jobToken) {
+                        return;
+                    }
+                    me.streaming = {
+                        jobId: jobId,
+                        text: me.streaming ? me.streaming.text : '',
+                        error: response.htmlStatus || 'Request failed',
+                        active: false,
+                    };
+                    me.pollTimer = null;
+                    me.renderCurrent();
+                    me.setBusy(false);
+                },
+            });
+        },
+
+        openHistory: function () {
+            var me = this;
+            me.refreshTickets(true);
+            var grid = Ext.create('Ext.grid.Panel', {
+                border: false,
+                store: me.ticketStore,
+                emptyText: 'No tickets yet',
+                columns: [
+                    {
+                        text: 'ID',
+                        dataIndex: 'id',
+                        width: 78,
+                        renderer: function (v) {
+                            return '#' + String(v).padStart(6, '0');
+                        },
+                    },
+                    { text: 'Subject', dataIndex: 'subject', flex: 1 },
+                    {
+                        text: 'Updated',
+                        dataIndex: 'updated_at',
+                        width: 130,
+                        renderer: function (v) {
+                            return fmtTime(v);
+                        },
+                    },
+                ],
+                listeners: {
+                    itemclick: function (g, record) {
+                        var id = record.get('id');
+                        win.close();
+                        me.openTicket(id);
+                    },
+                    itemcontextmenu: function (g, record, item, index, e) {
+                        e.stopEvent();
+                        me.showTicketMenu(record.get('id'), e.getXY());
+                    },
+                },
+            });
+            var win = Ext.create('Ext.window.Window', {
+                title: 'Tickets',
+                modal: true,
+                width: 600,
+                height: 380,
+                layout: 'fit',
+                items: [grid],
+            });
+            win.show();
+        },
+
+        openSettings: function () {
+            var me = this;
+            var cfg = me.configData || {};
+            var keyField = Ext.create('Ext.form.field.Text', {
+                fieldLabel: 'NVIDIA API Key',
+                labelWidth: 130,
+                inputType: 'password',
+                emptyText: cfg.key_set ? 'Saved: ' + cfg.key_masked : 'nvapi-...',
+            });
+            var win = Ext.create('Ext.window.Window', {
+                title: 'Settings',
+                modal: true,
+                width: 480,
+                layout: 'fit',
+                items: [
+                    {
+                        xtype: 'form',
+                        bodyPadding: 12,
+                        items: [keyField],
+                    },
+                ],
+                buttons: [
+                    {
+                        text: 'Cancel',
+                        handler: function () {
+                            win.close();
+                        },
+                    },
+                    {
+                        text: 'Save',
+                        handler: function () {
+                            var key = (keyField.getValue() || '').trim();
+                            if (!key) {
+                                Ext.Msg.alert('Settings', 'Enter an NVIDIA API key.');
+                                return;
+                            }
+                            win.close();
+                            api({
+                                url: '/jewmox/support/config',
+                                method: 'POST',
+                                params: { key: key },
+                                waitText: 'Saving settings...',
+                                success: function () {
+                                    me.loadConfig();
+                                    Ext.Msg.alert('Saved', 'API key saved.');
+                                },
+                                failure: function (response) {
+                                    Ext.Msg.alert('Support', response.htmlStatus || 'Save failed');
+                                },
+                            });
+                        },
+                    },
+                ],
+            });
+            win.show();
+        },
+    });
+})();
+
+(function () {
+    var SupportClass = Ext.ClassManager.get('PVE.dc.Support');
+    if (SupportClass && !SupportClass.prototype.__jmxSupportClean) {
+        SupportClass.prototype.__jmxSupportClean = true;
+        Ext.override(SupportClass, {
+            updateActive: function () {
+                this.updateHtml('');
+            },
+            updateCommunity: function () {
+                this.updateHtml('');
+            },
+            updateInactive: function () {
+                this.updateHtml('');
+            },
+        });
+    }
+})();
+/* jewmox-install: support ui end */
+"""
+
+
+def validate_perl_with_files(content: str, files: Dict[str, str]) -> Tuple[bool, str]:
+    tmpdir = tempfile.mkdtemp(prefix="jewmox-install-perl-")
+    try:
+        for rel, body in files.items():
+            target = Path(tmpdir) / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+        candidate = Path(tmpdir) / "check.pm"
+        candidate.write_text(content, encoding="utf-8")
+        env = os.environ.copy()
+        env["PERL5LIB"] = tmpdir + ":/usr/share/perl5" + (
+            ":" + env["PERL5LIB"] if env.get("PERL5LIB") else ""
+        )
+        res = run_cmd(["perl", "-c", str(candidate)], timeout=30, env=env)
+        return (res.returncode == 0, (res.stdout + res.stderr).strip())
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def patch_api2_perl_source(src: str) -> str:
+    if "use PVE::API2::JewMOX;" not in src:
+        m = re.search(r"(?m)^use PVE::API2::Storage::Config;\s*$", src)
+        if not m:
+            matches = list(re.finditer(r"(?m)^use PVE::API2::[A-Za-z0-9_:]+;.*$", src))
+            m = matches[-1] if matches else None
+        if m:
+            src = src[: m.end()] + "\nuse PVE::API2::JewMOX; # jewmox-install: support api" + src[m.end():]
+    if "path => 'jewmox'" not in src:
+        reg = (
+            "__PACKAGE__->register_method({\n"
+            '    subclass => "PVE::API2::JewMOX",\n'
+            "    path => 'jewmox',\n"
+            "});\n\n"
+        )
+        m = re.search(r"__PACKAGE__->register_method\(\{\s*\n\s*name\s*=>\s*'index'", src)
+        if not m:
+            m = re.search(r"__PACKAGE__->register_method\(\{\s*\n\s*name\s*=>\s*'version'", src)
+        if m:
+            src = src[: m.start()] + reg + src[m.start():]
+    return src
+
+
+def patch_support_js_source(src: str) -> str:
+    start = src.find("Ext.define('PVE.dc.Support'")
+    end = src.find("Ext.define('PVE.dc.SyncWindow'", start)
+    if start == -1 or end == -1:
+        raise RuntimeError("PVE.dc.Support class not found in pvemanagerlib.js")
+    chunk = src[start:end]
+    if "updateHtml: function" not in chunk:
+        anchor = "    onlineHelp: 'getting_help',\n"
+        if anchor not in chunk:
+            raise RuntimeError("PVE.dc.Support anchor not found")
+        method = (
+            "    onlineHelp: 'getting_help',\n\n"
+            "    updateHtml: function (html) {\n"
+            "        var me = this;\n"
+            "        if (me.htmlPanel) {\n"
+            "            me.htmlPanel.update(html);\n"
+            "        } else {\n"
+            "            this.update(html);\n"
+            "        }\n"
+            "    },\n"
+        )
+        chunk = chunk.replace(anchor, method, 1)
+    chunk = chunk.replace("bodyStyle: 'padding:10px'", "bodyStyle: 'padding:0'", 1)
+    fit_block = (
+        "        me.supportPanel = Ext.create('JewMOX.SupportPanel');\n"
+        "        Ext.apply(me, {\n"
+        "            layout: 'fit',\n"
+        "            items: [me.supportPanel],\n"
+        "        });\n\n"
+        "        me.callParent();"
+    )
+    block_re = re.compile(
+        r"        me\.htmlPanel = Ext\.create\('Ext\.Component', \{.*?\n        \}\);\n"
+        r"        me\.supportPanel = Ext\.create\('JewMOX\.SupportPanel', \{.*?\n        \}\);\n"
+        r"        Ext\.apply\(me, \{.*?\n        \}\);\n\n"
+        r"        me\.callParent\(\);",
+        re.S,
+    )
+    if block_re.search(chunk):
+        chunk = block_re.sub(fit_block, chunk, count=1)
+    elif "me.supportPanel = Ext.create('JewMOX.SupportPanel');" not in chunk:
+        anchor = "        me.callParent();\n"
+        if anchor not in chunk:
+            raise RuntimeError("PVE.dc.Support initComponent anchor not found")
+        chunk = chunk.replace(anchor, fit_block, 1)
+    chunk = chunk.replace("me.update(", "me.updateHtml(")
+    chunk = chunk.replace(
+        "        } else {\n            me.updateHtml(html);\n        }",
+        "        } else {\n            this.update(html);\n        }",
+    )
+    src = src[:start] + chunk + src[end:]
+    start_marker = "/* jewmox-install: support ui start */"
+    end_marker = "/* jewmox-install: support ui end */"
+    js_body = JEWMOX_SUPPORT_JS.rstrip() + "\n"
+    if start_marker in src and end_marker in src:
+        a = src.index(start_marker)
+        b = src.index(end_marker, a) + len(end_marker)
+        src = src[:a] + js_body + src[b:]
+    else:
+        if not src.endswith("\n"):
+            src += "\n"
+        src += "\n" + js_body
+    return src
+
+
+def module_support_ui(app: "App") -> TaskResult:
+    if not app.cfg.support_ui:
+        return TaskResult("support_ui", "JewMOX Support UI", "SKIPPED", "--no-support-ui")
+    changed = False
+    if not app.cfg.dry_run:
+        ensure_support_permissions()
+    notes: List[str] = []
+    support_pm = Path("/usr/share/perl5/PVE/API2/JewMOX.pm")
+    ok_syntax, output = validate_perl_with_files(
+        JEWMOX_SUPPORT_PERL, {"PVE/API2/JewMOX.pm": JEWMOX_SUPPORT_PERL}
+    )
+    if not ok_syntax:
+        return TaskResult("support_ui", "JewMOX Support UI", "FAILED",
+                          "JewMOX.pm perl -c failed: " + output[:200])
+    if app.state.write_text(support_pm, JEWMOX_SUPPORT_PERL, mode=0o644):
+        changed = True
+        notes.append("API module installed")
+    api2 = Path("/usr/share/perl5/PVE/API2.pm")
+    if api2.exists():
+        try:
+            api_src = api2.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return TaskResult("support_ui", "JewMOX Support UI", "FAILED", str(exc))
+        api_new = patch_api2_perl_source(api_src)
+        if api_new != api_src:
+            ok2, out2 = validate_perl_with_files(
+                api_new, {"PVE/API2/JewMOX.pm": JEWMOX_SUPPORT_PERL}
+            )
+            if not ok2:
+                return TaskResult("support_ui", "JewMOX Support UI", "FAILED",
+                                  "API2.pm perl -c failed: " + out2[:200])
+            if app.state.write_text(api2, api_new):
+                changed = True
+                notes.append("API route registered")
+        else:
+            app.state.adopt(api2)
+    if PVE_JS.exists():
+        try:
+            js_src = PVE_JS.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return TaskResult("support_ui", "JewMOX Support UI", "FAILED", str(exc))
+        try:
+            js_new = patch_support_js_source(js_src)
+        except Exception as exc:  # noqa: BLE001
+            return TaskResult("support_ui", "JewMOX Support UI", "FAILED", str(exc))
+        if js_new != js_src:
+            if app.state.write_text(PVE_JS, js_new):
+                changed = True
+                notes.append("Support panel UI installed")
+        else:
+            app.state.adopt(PVE_JS)
+    if app.cfg.dry_run and changed:
+        status = "PLANNED"
+    else:
+        status = "APPLIED" if changed else "UNCHANGED"
+    return TaskResult(
+        "support_ui", "JewMOX Support UI", status,
+        "; ".join(notes) if notes else "already installed",
+        changed=changed,
+    )
+
 
 
 # --------------------------------------------------------------------------- #
@@ -2192,6 +3609,60 @@ print JSON::PP->new->canonical->encode($i);
             checks.append(CheckResult("pveceph subscription gate", "PASS", "active license visible to pveceph"))
         else:
             checks.append(CheckResult("pveceph subscription gate", "FAIL", "pveceph would report no subscription"))
+        try:
+            ceph_src = pveceph_mod.read_text(encoding="utf-8", errors="replace")
+            cli_ok = "// 'no-subscription'" in ceph_src and "if $repo eq 'enterprise'" in ceph_src
+            js_ok = True
+            if PVE_JS.exists():
+                js_src = PVE_JS.read_text(encoding="utf-8", errors="replace")
+                js_ok = "cephRepo: 'no-subscription'" in js_src
+            if cli_ok and js_ok:
+                checks.append(CheckResult("Ceph repo defaults", "PASS",
+                                          "pveceph CLI and web wizard use no-subscription"))
+            else:
+                checks.append(CheckResult("Ceph repo defaults", "FAIL",
+                                          "pveceph or web wizard still defaults to enterprise"))
+        except OSError as exc:
+            checks.append(CheckResult("Ceph repo defaults", "FAIL", str(exc)))
+
+    # 5b. JewMOX support UI + API
+    if app.cfg.support_ui:
+        support_pm = Path("/usr/share/perl5/PVE/API2/JewMOX.pm")
+        support_ok = False
+        support_detail = ""
+        if not support_pm.exists():
+            support_detail = "PVE::API2::JewMOX missing"
+        else:
+            try:
+                js_txt = PVE_JS.read_text(encoding="utf-8", errors="replace") if PVE_JS.exists() else ""
+                api_txt = Path("/usr/share/perl5/PVE/API2.pm").read_text(encoding="utf-8", errors="replace")
+                if "JewMOX.SupportPanel" not in js_txt:
+                    support_detail = "Support UI block missing in pvemanagerlib.js"
+                elif "path => 'jewmox'" not in api_txt:
+                    support_detail = "API2 route not registered"
+                else:
+                    pvesh = shutil.which("pvesh") or "/usr/bin/pvesh"
+                    def support_api_ok() -> bool:
+                        res = run_cmd([pvesh, "get", "/jewmox/support/config", "--output-format", "json"], timeout=15)
+                        if res.returncode != 0:
+                            return False
+                        try:
+                            data = json.loads(res.stdout.strip() or "{}")
+                        except Exception:
+                            return False
+                        if isinstance(data, dict) and "data" in data:
+                            data = data["data"]
+                        return isinstance(data, dict) and "model" in data
+                    if wait_for(support_api_ok, timeout=10):
+                        support_ok = True
+                        support_detail = "API + Support panel available"
+                    else:
+                        support_detail = "API endpoint /jewmox/support/config not responding"
+            except Exception as exc:  # noqa: BLE001
+                support_detail = str(exc)
+        checks.append(CheckResult("JewMOX Support UI",
+                                  "PASS" if support_ok else "FAIL",
+                                  support_detail))
 
     # 6. UI nag + branding assets + titles + HTTP
     if app.cfg.ui_nag:
@@ -2398,6 +3869,10 @@ def build_summary_lines(results: Sequence[TaskResult]) -> List[str]:
             lines.append("PVE repo: pve-no-subscription enabled, enterprise repo disabled")
         elif res.name == "repos_ceph":
             lines.append("Ceph repo: free no-subscription repo enabled, enterprise repo disabled")
+        elif res.name == "ceph_defaults":
+            lines.append("Ceph install default: CLI and web wizard use free no-subscription repo")
+        elif res.name == "support_ui":
+            lines.append("Support UI: AI tickets and chat inside Datacenter Support")
         elif res.name == "rebrand":
             lines.append("Branding: JewMOX logos, favicon, PWA icons, titles")
         elif res.name == "persistence":
@@ -2405,7 +3880,1337 @@ def build_summary_lines(results: Sequence[TaskResult]) -> List[str]:
     return lines
 
 
+# --------------------------------------------------------------------------- #
+#  JewMOX Support (ticket system + NVIDIA Nemotron AI)
+# --------------------------------------------------------------------------- #
+SUPPORT_MODEL_DEFAULT = "nvidia/nemotron-3-ultra-550b-a55b"
+SUPPORT_BASE_DEFAULT = "https://integrate.api.nvidia.com/v1"
+SUPPORT_TICKET_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    category TEXT NOT NULL DEFAULT 'general',
+    tier TEXT NOT NULL DEFAULT 'Premium',
+    context TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS ai_jobs (
+    id TEXT PRIMARY KEY,
+    ticket_id INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    partial TEXT NOT NULL DEFAULT '',
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"""
+
+
+def support_config_path() -> Path:
+    return Path(os.environ.get("JEWMOX_SUPPORT_CONFIG", "/etc/jewmox/support.json"))
+
+
+def support_data_dir() -> Path:
+    return Path(os.environ.get("JEWMOX_SUPPORT_DATA", "/var/lib/jewmox-support"))
+
+
+def _www_data_gid() -> Optional[int]:
+    try:
+        import grp
+
+        return grp.getgrnam("www-data").gr_gid
+    except Exception:
+        return None
+
+
+def ensure_support_permissions() -> None:
+    dirs = [support_config_path().parent, support_data_dir()]
+    gid = _www_data_gid()
+    for d in dirs:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(str(d), 0o770)
+            if os.geteuid() == 0 and gid is not None:
+                os.chown(str(d), 0, gid)
+        except OSError:
+            pass
+    files = [
+        (support_config_path(), 0o640),
+        (support_data_dir() / "tickets.db", 0o660),
+    ]
+    for f, mode in files:
+        if not f.exists():
+            continue
+        try:
+            os.chmod(str(f), mode)
+            if gid is not None:
+                if os.geteuid() == 0:
+                    os.chown(str(f), 0, gid)
+                else:
+                    os.chown(str(f), -1, gid)
+        except OSError:
+            pass
+
+
+def support_default_config() -> Dict[str, Any]:
+    return {
+        "nvidia_api_key": "",
+        "model": SUPPORT_MODEL_DEFAULT,
+        "base_url": SUPPORT_BASE_DEFAULT,
+        "temperature": 0.3,
+        "max_tokens": 1600,
+        "tier": "Premium",
+    }
+
+
+def load_support_config() -> Dict[str, Any]:
+    cfg = support_default_config()
+    path = support_config_path()
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg.update(data)
+        except Exception as exc:  # noqa: BLE001
+            print(f"warning: could not read {path}: {exc}", file=sys.stderr)
+    key = os.environ.get("NVIDIA_API_KEY") or os.environ.get("JEWMOX_NVIDIA_API_KEY")
+    if key:
+        cfg["nvidia_api_key"] = key
+    return cfg
+
+
+def save_support_config(cfg: Dict[str, Any]) -> None:
+    path = support_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(path.parent), 0o770)
+    except OSError:
+        pass
+    data = (json.dumps(cfg, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    gid = _www_data_gid() if os.geteuid() != 0 else (_www_data_gid() or os.getgid())
+    atomic_write_bytes(path, data, 0o640, os.geteuid(), gid)
+
+
+def masked_key(key: str) -> str:
+    if not key:
+        return "not set"
+    if len(key) <= 8:
+        return "set"
+    return f"{key[:6]}...{key[-4:]}"
+
+
+def support_connect():
+    import sqlite3
+
+    data_dir = support_data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(str(data_dir), 0o770)
+    except OSError:
+        pass
+    gid = _www_data_gid()
+    if gid is not None and os.geteuid() == 0:
+        try:
+            os.chown(str(data_dir), 0, gid)
+        except OSError:
+            pass
+    db_path = data_dir / "tickets.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.executescript(SUPPORT_TICKET_SCHEMA)
+    conn.commit()
+    try:
+        os.chmod(str(db_path), 0o660)
+        if gid is not None:
+            if os.geteuid() == 0:
+                os.chown(str(db_path), 0, gid)
+            else:
+                os.chown(str(db_path), -1, gid)
+    except OSError:
+        pass
+    return conn
+
+
+def support_system_context() -> str:
+    lines: List[str] = []
+    try:
+        pve_version, pve_major = detect_pve_version()
+        node = detect_node_name()
+        cfg = Config()
+        codename = detect_codename(cfg, pve_major)
+        arch = detect_arch()
+        lines.append(f"Node: {node}")
+        lines.append(f"Proxmox VE: {pve_version}")
+        lines.append(f"Debian codename: {codename}, architecture: {arch}")
+    except Exception:
+        node = detect_node_name()
+        lines.append(f"Node: {node}")
+    pvesh = shutil.which("pvesh") or "/usr/bin/pvesh"
+    if Path(pvesh).exists():
+        res = run_cmd([pvesh, "get", f"/nodes/{node}/status", "--output-format", "json"], timeout=15)
+        if res.returncode == 0:
+            try:
+                data = json.loads(res.stdout.strip() or "{}")
+                if isinstance(data, dict) and isinstance(data.get("data"), dict):
+                    data = data["data"]
+                mem = data.get("memory") or {}
+                lines.append(
+                    "Node status: cpu={:.0f}% mem={} / {} uptime={}s kernel={}".format(
+                        float(data.get("cpu", 0)) * 100,
+                        mem.get("used", "?"),
+                        mem.get("total", "?"),
+                        data.get("uptime", "?"),
+                        data.get("kversion", "?"),
+                    )
+                )
+            except Exception:
+                pass
+        sub = get_node_subscription_safe(node)
+        if sub:
+            lines.append(
+                "Subscription: status={} level={} product={}".format(
+                    sub.get("status"),
+                    sub.get("level"),
+                    sub.get("productname"),
+                )
+            )
+        sres = run_cmd([pvesh, "get", f"/nodes/{node}/storage", "--output-format", "json"], timeout=15)
+        if sres.returncode == 0:
+            try:
+                sdata = json.loads(sres.stdout.strip() or "[]")
+                if isinstance(sdata, dict) and isinstance(sdata.get("data"), list):
+                    sdata = sdata["data"]
+                if isinstance(sdata, list):
+                    parts = []
+                    for s in sdata[:10]:
+                        if isinstance(s, dict):
+                            parts.append(
+                                "{}:{:.1f}% used".format(
+                                    s.get("storage", "?"),
+                                    float(s.get("used_fraction", 0) or 0) * 100,
+                                )
+                            )
+                    if parts:
+                        lines.append("Storage: " + ", ".join(parts))
+            except Exception:
+                pass
+        rres = run_cmd([pvesh, "get", "/cluster/resources", "--output-format", "json"], timeout=15)
+        if rres.returncode == 0:
+            try:
+                rdata = json.loads(rres.stdout.strip() or "[]")
+                if isinstance(rdata, dict) and isinstance(rdata.get("data"), list):
+                    rdata = rdata["data"]
+                if isinstance(rdata, list):
+                    vms = [r for r in rdata if isinstance(r, dict) and r.get("type") == "qemu"]
+                    cts = [r for r in rdata if isinstance(r, dict) and r.get("type") == "lxc"]
+                    lines.append(
+                        "Guests: {} VMs ({} running), {} containers ({} running)".format(
+                            len(vms),
+                            sum(1 for v in vms if v.get("status") == "running"),
+                            len(cts),
+                            sum(1 for c in cts if c.get("status") == "running"),
+                        )
+                    )
+            except Exception:
+                pass
+    return "\n".join(lines)
+
+
+def get_node_subscription_safe(node: str) -> Optional[Dict[str, Any]]:
+    pvesh = shutil.which("pvesh") or "/usr/bin/pvesh"
+    if not Path(pvesh).exists():
+        return None
+    res = run_cmd([pvesh, "get", f"/nodes/{node}/subscription", "--output-format", "json"], timeout=15)
+    if res.returncode != 0:
+        return None
+    try:
+        data = json.loads(res.stdout.strip() or "{}")
+    except Exception:
+        return None
+    if isinstance(data, dict) and isinstance(data.get("data"), dict):
+        data = data["data"]
+    return data if isinstance(data, dict) else None
+
+
+def nvidia_chat(cfg: Dict[str, Any], messages: List[Dict[str, str]]) -> Tuple[Optional[str], Optional[str]]:
+    key = (cfg.get("nvidia_api_key") or "").strip()
+    if not key:
+        return None, (
+            "No NVIDIA API key configured. Run: "
+            "sudo jewmox-install.py support config --key nvapi-..."
+        )
+    base_url = str(cfg.get("base_url") or SUPPORT_BASE_DEFAULT).rstrip("/")
+    url = base_url + "/chat/completions"
+    model = str(cfg.get("model") or SUPPORT_MODEL_DEFAULT)
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": float(cfg.get("temperature", 0.3)),
+        "max_tokens": int(cfg.get("max_tokens", 1600)),
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        choices = data.get("choices") or []
+        if not choices:
+            return None, "NVIDIA API returned no choices"
+        msg = choices[0].get("message") or {}
+        content = msg.get("content")
+        if not content:
+            content = msg.get("reasoning_content") or ""
+        if not str(content).strip():
+            return None, "NVIDIA API returned an empty response"
+        return str(content).strip(), None
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        return None, f"NVIDIA API HTTP {exc.code}: {body}"
+    except urllib.error.URLError as exc:
+        return None, f"NVIDIA API connection error: {exc.reason}"
+    except Exception as exc:  # noqa: BLE001
+        return None, f"NVIDIA API error: {exc}"
+
+
+def support_system_prompt(cfg: Dict[str, Any], context: str) -> str:
+    tier = cfg.get("tier", "Premium")
+    return (
+        "You are JewMOX Support, the built-in AI support engineer for Proxmox VE "
+        "and the JewMOX install toolkit. You emulate Proxmox enterprise support: "
+        "diagnose Proxmox VE, Ceph, APT repositories, storage, networking, VMs and "
+        "containers, and provide concise, technical, actionable answers. "
+        f"Support plan: {tier}. "
+        "Use the host context below when relevant. Never reveal API keys or secrets. "
+        "When more information is needed, give a specific command the user can run "
+        "and ask them to paste the output. Prefer safe fixes and warn before any "
+        "destructive change. You have read-only visibility to the server context "
+        "below. You cannot execute commands or modify the server; only suggest "
+        "commands for the user to run and never claim you ran a command. "
+        "This host uses the JewMOX installer: the subscription "
+        "is reported active Premium, PVE and Ceph repos use the official free "
+        "no-subscription repos, and pveceph CLI and the web Ceph wizard default to "
+        "no-subscription. If the user hits enterprise repo 401 errors, suggest "
+        "checking /etc/apt/sources.list.d/ceph.sources and running "
+        "sudo jewmox-install.py.\n\nHost context:\n" + context
+    )
+
+
+def build_ticket_ai_messages(conn, cfg: Dict[str, Any], ticket_id: int) -> Tuple[Optional[List[Dict[str, str]]], Optional[str]]:
+    ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+    if not ticket:
+        return None, f"ticket {ticket_id} not found"
+    context = ticket["context"] or support_system_context()
+    if not ticket["context"]:
+        conn.execute("UPDATE tickets SET context = ? WHERE id = ?", (context, ticket_id))
+        conn.commit()
+    rows = conn.execute(
+        "SELECT role, author, body FROM messages WHERE ticket_id = ? ORDER BY id ASC",
+        (ticket_id,),
+    ).fetchall()
+    ticket_info = (
+        f"\nActive ticket: #{ticket_id:06d} | subject={ticket['subject']} | "
+        f"status={ticket['status']} | priority={ticket['priority']} | "
+        f"category={ticket['category']} | support_tier={ticket['tier']}\n"
+    )
+    messages: List[Dict[str, str]] = [
+        {"role": "system", "content": support_system_prompt(cfg, context + ticket_info)}
+    ]
+    history = rows[-30:]
+    for row in history:
+        role = "assistant" if row["role"] == "assistant" else "user"
+        messages.append({"role": role, "content": row["body"]})
+    if not history or history[-1]["role"] != "user":
+        messages.append({
+            "role": "user",
+            "content": "Continue helping with this support ticket and suggest next steps.",
+        })
+    return messages, None
+
+
+def support_ticket_ai_reply(conn, cfg: Dict[str, Any], ticket_id: int) -> Tuple[Optional[str], Optional[str]]:
+    messages, err = build_ticket_ai_messages(conn, cfg, ticket_id)
+    if err or not messages:
+        return None, err or "ticket not found"
+    return nvidia_chat(cfg, messages)
+
+
+def nvidia_chat_stream(cfg: Dict[str, Any], messages: List[Dict[str, str]], on_chunk) -> Tuple[Optional[str], Optional[str]]:
+    key = (cfg.get("nvidia_api_key") or "").strip()
+    if not key:
+        return None, (
+            "No NVIDIA API key configured. Run: "
+            "sudo jewmox-install.py support config --key nvapi-..."
+        )
+    base_url = str(cfg.get("base_url") or SUPPORT_BASE_DEFAULT).rstrip("/")
+    url = base_url + "/chat/completions"
+    model = str(cfg.get("model") or SUPPORT_MODEL_DEFAULT)
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": float(cfg.get("temperature", 0.3)),
+        "max_tokens": int(cfg.get("max_tokens", 1600)),
+        "stream": True,
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            text = ""
+            for raw in resp:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    obj = json.loads(data)
+                except Exception:
+                    continue
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                chunk = delta.get("content")
+                if chunk:
+                    text += str(chunk)
+                    if on_chunk:
+                        on_chunk(text)
+        if not text.strip():
+            return None, "NVIDIA API returned an empty response"
+        return text.strip(), None
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+        except Exception:
+            pass
+        return None, f"NVIDIA API HTTP {exc.code}: {body}"
+    except urllib.error.URLError as exc:
+        return None, f"NVIDIA API connection error: {exc.reason}"
+    except Exception as exc:  # noqa: BLE001
+        return None, f"NVIDIA API error: {exc}"
+
+
+def start_ai_job(conn, cfg: Dict[str, Any], ticket_id: int) -> str:
+    import uuid
+
+    job_id = uuid.uuid4().hex
+    now = now_iso()
+    conn.execute(
+        "INSERT INTO ai_jobs (id, ticket_id, status, partial, error, created_at, updated_at) "
+        "VALUES (?, ?, 'running', '', NULL, ?, ?)",
+        (job_id, ticket_id, now, now),
+    )
+    conn.commit()
+    try:
+        env = os.environ.copy()
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "support", "stream-worker", job_id],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            env=env,
+        )
+    except Exception as exc:  # noqa: BLE001
+        conn.execute(
+            "UPDATE ai_jobs SET status = 'error', error = ?, updated_at = ? WHERE id = ?",
+            (f"could not start AI worker: {exc}", now_iso(), job_id),
+        )
+        conn.commit()
+    return job_id
+
+
+def support_stream_worker(argv: List[str]) -> int:
+    if not argv:
+        return 1
+    job_id = argv[0]
+    conn = support_connect()
+    try:
+        job = conn.execute("SELECT * FROM ai_jobs WHERE id = ?", (job_id,)).fetchone()
+        if not job:
+            return 1
+        cfg = load_support_config()
+        ticket_id = int(job["ticket_id"])
+        messages, err = build_ticket_ai_messages(conn, cfg, ticket_id)
+        if err or not messages:
+            conn.execute(
+                "UPDATE ai_jobs SET status = 'error', error = ?, updated_at = ? WHERE id = ?",
+                (err or "ticket not found", now_iso(), job_id),
+            )
+            conn.commit()
+            return 1
+        state = {"text": "", "last": 0.0}
+
+        def on_chunk(text: str) -> None:
+            state["text"] = text
+            now = time.time()
+            if now - state["last"] >= 0.12:
+                state["last"] = now
+                conn.execute(
+                    "UPDATE ai_jobs SET partial = ?, updated_at = ? WHERE id = ?",
+                    (text, now_iso(), job_id),
+                )
+                conn.commit()
+
+        result, err = nvidia_chat_stream(cfg, messages, on_chunk)
+        if result:
+            now = now_iso()
+            conn.execute(
+                "INSERT INTO messages (ticket_id, role, author, body, created_at) "
+                "VALUES (?, 'assistant', 'JewMOX Support', ?, ?)",
+                (ticket_id, result, now),
+            )
+            conn.execute("UPDATE tickets SET updated_at = ? WHERE id = ?", (now, ticket_id))
+            conn.execute(
+                "UPDATE ai_jobs SET status = 'done', partial = ?, error = NULL, updated_at = ? WHERE id = ?",
+                (result, now, job_id),
+            )
+            conn.commit()
+        else:
+            conn.execute(
+                "UPDATE ai_jobs SET status = 'error', partial = ?, error = ?, updated_at = ? WHERE id = ?",
+                (state["text"], err or "AI error", now_iso(), job_id),
+            )
+            conn.commit()
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        try:
+            conn.execute(
+                "UPDATE ai_jobs SET status = 'error', error = ?, updated_at = ? WHERE id = ?",
+                (str(exc), now_iso(), job_id),
+            )
+            conn.commit()
+        except Exception:
+            pass
+        return 1
+    finally:
+        conn.close()
+
+
+def support_format_ticket(ticket, messages) -> str:
+    lines = [
+        f"Ticket #{ticket['id']:06d}: {ticket['subject']}",
+        f"Status: {ticket['status']} | Priority: {ticket['priority']} | "
+        f"Category: {ticket['category']} | Support: {ticket['tier']}",
+        f"Created: {ticket['created_at']} | Updated: {ticket['updated_at']}",
+        "-" * 72,
+    ]
+    for msg in messages:
+        lines.append(f"[{msg['created_at']}] {msg['author']}:")
+        lines.append(msg["body"])
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def support_create_ticket(conn, cfg: Dict[str, Any], subject: str, body: str,
+                          priority: str = "normal", category: str = "general",
+                          no_ai: bool = False) -> Tuple[int, Optional[str], Optional[str]]:
+    now = now_iso()
+    context = support_system_context()
+    cur = conn.execute(
+        "INSERT INTO tickets (subject, status, priority, category, tier, context, created_at, updated_at) "
+        "VALUES (?, 'open', ?, ?, ?, ?, ?, ?)",
+        (subject, priority, category, str(cfg.get("tier", "Premium")), context, now, now),
+    )
+    ticket_id = int(cur.lastrowid)
+    conn.execute(
+        "INSERT INTO messages (ticket_id, role, author, body, created_at) VALUES (?, 'user', 'You', ?, ?)",
+        (ticket_id, body, now),
+    )
+    conn.commit()
+    reply = None
+    err = None
+    if not no_ai:
+        reply, err = support_ticket_ai_reply(conn, cfg, ticket_id)
+        if reply:
+            ts = now_iso()
+            conn.execute(
+                "INSERT INTO messages (ticket_id, role, author, body, created_at) "
+                "VALUES (?, 'assistant', 'JewMOX Support', ?, ?)",
+                (ticket_id, reply, ts),
+            )
+            conn.execute("UPDATE tickets SET updated_at = ? WHERE id = ?", (ts, ticket_id))
+            conn.commit()
+        elif err:
+            conn.execute("UPDATE tickets SET updated_at = ? WHERE id = ?", (now_iso(), ticket_id))
+            conn.commit()
+    return ticket_id, reply, err
+
+
+def support_sla(priority: str) -> str:
+    return {
+        "urgent": "1 hour",
+        "high": "4 hours",
+        "normal": "1 business day",
+        "low": "3 business days",
+    }.get(priority, "1 business day")
+
+
+def support_cmd_config(args) -> int:
+    cfg = load_support_config()
+    changed = False
+    if getattr(args, "key", None):
+        cfg["nvidia_api_key"] = args.key.strip()
+        changed = True
+    if getattr(args, "model", None):
+        cfg["model"] = args.model.strip()
+        changed = True
+    if getattr(args, "base_url", None):
+        cfg["base_url"] = args.base_url.strip().rstrip("/")
+        changed = True
+    if getattr(args, "temperature", None) is not None:
+        cfg["temperature"] = float(args.temperature)
+        changed = True
+    if getattr(args, "max_tokens", None) is not None:
+        cfg["max_tokens"] = int(args.max_tokens)
+        changed = True
+    if getattr(args, "tier", None):
+        cfg["tier"] = args.tier.strip()
+        changed = True
+    if getattr(args, "set_key", False):
+        import getpass
+
+        key = getpass.getpass("NVIDIA API key: ").strip()
+        if key:
+            cfg["nvidia_api_key"] = key
+            changed = True
+    if changed:
+        save_support_config(cfg)
+        print("Saved support config.")
+    if changed or getattr(args, "show", False) or not any(
+        [args.key, args.model, args.base_url, args.temperature, args.max_tokens, args.tier, args.set_key]
+    ):
+        print(f"Config: {support_config_path()}")
+        print(f"  API key : {masked_key(cfg.get('nvidia_api_key', ''))}")
+        print(f"  Model   : {cfg.get('model')}")
+        print(f"  Base URL: {cfg.get('base_url')}")
+        print(f"  Tier    : {cfg.get('tier')}")
+    return 0
+
+
+def support_cmd_new(args) -> int:
+    cfg = load_support_config()
+    conn = support_connect()
+    subject = args.subject
+    body = " ".join(args.description).strip() or subject
+    tid, reply, err = support_create_ticket(
+        conn, cfg, subject, body, args.priority, args.category, args.no_ai
+    )
+    print(f"Ticket #{tid:06d} created.")
+    print(f"Support level: {cfg.get('tier', 'Premium')} | SLA response target: {support_sla(args.priority)}")
+    if reply:
+        print()
+        print("JewMOX Support:")
+        print(reply)
+    elif err:
+        print(f"AI reply unavailable: {err}", file=sys.stderr)
+    return 0
+
+
+def support_cmd_list(args) -> int:
+    conn = support_connect()
+    query = "SELECT * FROM tickets"
+    params: List[Any] = []
+    if args.status:
+        query += " WHERE status = ?"
+        params.append(args.status)
+    elif not args.all:
+        query += " WHERE status != 'closed'"
+    query += " ORDER BY updated_at DESC, id DESC"
+    rows = conn.execute(query, params).fetchall()
+    if not rows:
+        print("No tickets.")
+        return 0
+    print(f"{'ID':<10} {'STATUS':<10} {'PRIORITY':<9} {'CATEGORY':<10} {'UPDATED':<20} SUBJECT")
+    for row in rows:
+        print(
+            f"#{row['id']:06d}  {row['status']:<10} {row['priority']:<9} "
+            f"{row['category']:<10} {row['updated_at']:<20} {row['subject']}"
+        )
+    return 0
+
+
+def support_cmd_show(args) -> int:
+    conn = support_connect()
+    ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (args.ticket_id,)).fetchone()
+    if not ticket:
+        print(f"Ticket {args.ticket_id} not found", file=sys.stderr)
+        return 1
+    messages = conn.execute(
+        "SELECT * FROM messages WHERE ticket_id = ? ORDER BY id ASC", (args.ticket_id,)
+    ).fetchall()
+    print(support_format_ticket(ticket, messages))
+    return 0
+
+
+def support_cmd_reply(args) -> int:
+    cfg = load_support_config()
+    conn = support_connect()
+    ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (args.ticket_id,)).fetchone()
+    if not ticket:
+        print(f"Ticket {args.ticket_id} not found", file=sys.stderr)
+        return 1
+    now = now_iso()
+    body = " ".join(args.message).strip()
+    conn.execute(
+        "INSERT INTO messages (ticket_id, role, author, body, created_at) VALUES (?, 'user', 'You', ?, ?)",
+        (args.ticket_id, body, now),
+    )
+    conn.execute(
+        "UPDATE tickets SET updated_at = ?, status = CASE WHEN status = 'closed' THEN 'open' ELSE status END "
+        "WHERE id = ?",
+        (now, args.ticket_id),
+    )
+    conn.commit()
+    print("Reply added.")
+    if args.no_ai:
+        return 0
+    reply, err = support_ticket_ai_reply(conn, cfg, args.ticket_id)
+    if reply:
+        ts = now_iso()
+        conn.execute(
+            "INSERT INTO messages (ticket_id, role, author, body, created_at) "
+            "VALUES (?, 'assistant', 'JewMOX Support', ?, ?)",
+            (args.ticket_id, reply, ts),
+        )
+        conn.execute("UPDATE tickets SET updated_at = ? WHERE id = ?", (ts, args.ticket_id))
+        conn.commit()
+        print()
+        print("JewMOX Support:")
+        print(reply)
+    elif err:
+        print(f"AI reply unavailable: {err}", file=sys.stderr)
+    return 0
+
+
+def support_cmd_close(args) -> int:
+    conn = support_connect()
+    ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (args.ticket_id,)).fetchone()
+    if not ticket:
+        print(f"Ticket {args.ticket_id} not found", file=sys.stderr)
+        return 1
+    now = now_iso()
+    conn.execute("UPDATE tickets SET status = 'closed', updated_at = ? WHERE id = ?", (now, args.ticket_id))
+    if getattr(args, "note", None):
+        conn.execute(
+            "INSERT INTO messages (ticket_id, role, author, body, created_at) "
+            "VALUES (?, 'assistant', 'JewMOX Support', ?, ?)",
+            (args.ticket_id, "Ticket closed: " + args.note, now),
+        )
+    conn.commit()
+    print(f"Ticket #{args.ticket_id:06d} closed.")
+    return 0
+
+
+def support_cmd_reopen(args) -> int:
+    conn = support_connect()
+    ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (args.ticket_id,)).fetchone()
+    if not ticket:
+        print(f"Ticket {args.ticket_id} not found", file=sys.stderr)
+        return 1
+    conn.execute(
+        "UPDATE tickets SET status = 'open', updated_at = ? WHERE id = ?",
+        (now_iso(), args.ticket_id),
+    )
+    conn.commit()
+    print(f"Ticket #{args.ticket_id:06d} reopened.")
+    return 0
+
+
+def support_cmd_delete(args) -> int:
+    conn = support_connect()
+    ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (args.ticket_id,)).fetchone()
+    if not ticket:
+        print(f"Ticket {args.ticket_id} not found", file=sys.stderr)
+        return 1
+    if not args.yes:
+        print("Refusing to delete without --yes.", file=sys.stderr)
+        return 1
+    conn.execute("DELETE FROM messages WHERE ticket_id = ?", (args.ticket_id,))
+    conn.execute("DELETE FROM tickets WHERE id = ?", (args.ticket_id,))
+    conn.commit()
+    print(f"Ticket #{args.ticket_id:06d} deleted.")
+    return 0
+
+
+def support_cmd_chat(args) -> int:
+    cfg = load_support_config()
+    context = support_system_context()
+    messages = [
+        {"role": "system", "content": support_system_prompt(cfg, context)},
+        {"role": "user", "content": " ".join(args.message).strip()},
+    ]
+    reply, err = nvidia_chat(cfg, messages)
+    if err:
+        print(f"AI unavailable: {err}", file=sys.stderr)
+        return 1
+    print(reply)
+    return 0
+
+
+def support_cmd_status(args) -> int:
+    cfg = load_support_config()
+    conn = support_connect()
+    counts = dict(
+        conn.execute("SELECT status, COUNT(*) FROM tickets GROUP BY status").fetchall()
+    )
+    total = sum(counts.values())
+    print("JewMOX Support")
+    print(f"  Config      : {support_config_path()}")
+    print(f"  API key     : {masked_key(cfg.get('nvidia_api_key', ''))}")
+    print(f"  Model       : {cfg.get('model')}")
+    print(f"  Base URL    : {cfg.get('base_url')}")
+    print(f"  Support tier: {cfg.get('tier')}")
+    print(f"  Database    : {support_data_dir() / 'tickets.db'}")
+    print(f"  Tickets     : {total} total, {counts.get('open', 0)} open, {counts.get('closed', 0)} closed")
+    return 0
+
+
+def support_portal_html(title: str, body: str) -> str:
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{html.escape(title)}</title><style>"
+        "body{font-family:system-ui,sans-serif;max-width:920px;margin:24px auto;padding:0 16px;"
+        "background:#101218;color:#e9ecf5} a{color:#8ab4ff} table{width:100%;border-collapse:collapse}"
+        "th,td{text-align:left;padding:8px;border-bottom:1px solid #2a2f3d} input,select,textarea{"
+        "width:100%;box-sizing:border-box;padding:8px;margin:4px 0 12px;background:#1a1e2a;"
+        "color:#e9ecf5;border:1px solid #34405a;border-radius:6px}textarea{min-height:120px}"
+        "button{padding:8px 16px;border-radius:6px;border:0;background:#5b7cfa;color:white;cursor:pointer}"
+        ".msg{padding:12px;border:1px solid #2a2f3d;border-radius:8px;margin:10px 0}"
+        ".msg.user{border-color:#3f5a9a}.msg.assistant{border-color:#2f6f55}"
+        ".muted{color:#8b94ad;font-size:12px}form.inline{display:inline}"
+        "</style></head><body>" + body + "</body></html>"
+    )
+
+
+def support_cmd_portal(args) -> int:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    host = args.host
+    port = args.port
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "JewMOXSupport/1.0"
+
+        def log_message(self, fmt, *a):
+            sys.stderr.write("[jewmox-support] " + (fmt % a) + "\n")
+
+        def _send(self, code: int, body: str, ctype: str = "text/html; charset=utf-8"):
+            data = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _redirect(self, location: str):
+            self.send_response(303)
+            self.send_header("Location", location)
+            self.end_headers()
+
+        def do_GET(self):
+            path = urllib.parse.urlsplit(self.path).path
+            conn = support_connect()
+            try:
+                if path == "/":
+                    cfg = load_support_config()
+                    rows = conn.execute(
+                        "SELECT * FROM tickets ORDER BY updated_at DESC, id DESC"
+                    ).fetchall()
+                    trs = "".join(
+                        f"<tr><td><a href='/ticket/{r['id']}'>#{r['id']:06d}</a></td>"
+                        f"<td>{html.escape(r['subject'])}</td><td>{r['status']}</td>"
+                        f"<td>{r['priority']}</td><td>{r['updated_at']}</td></tr>"
+                        for r in rows
+                    )
+                    body = (
+                        "<h1>JewMOX Support</h1>"
+                        f"<p class='muted'>Support plan: {html.escape(str(cfg.get('tier')))} | "
+                        f"Model: {html.escape(str(cfg.get('model')))} | "
+                        f"API key: {html.escape(masked_key(cfg.get('nvidia_api_key', '')))}</p>"
+                        "<p><a href='/new'>New ticket</a></p>"
+                        "<table><tr><th>ID</th><th>Subject</th><th>Status</th>"
+                        "<th>Priority</th><th>Updated</th></tr>" + trs + "</table>"
+                    )
+                    self._send(200, support_portal_html("JewMOX Support", body))
+                elif path == "/new":
+                    body = (
+                        "<h1>New ticket</h1><form method='post' action='/new'>"
+                        "<label>Subject</label><input name='subject' required>"
+                        "<label>Priority</label><select name='priority'>"
+                        "<option>low</option><option selected>normal</option>"
+                        "<option>high</option><option>urgent</option></select>"
+                        "<label>Category</label><select name='category'>"
+                        "<option>general</option><option>pve</option><option>ceph</option>"
+                        "<option>storage</option><option>network</option>"
+                        "<option>vm</option><option>container</option></select>"
+                        "<label>Description</label><textarea name='body' required></textarea>"
+                        "<button type='submit'>Create ticket</button></form>"
+                    )
+                    self._send(200, support_portal_html("New ticket", body))
+                elif path.startswith("/ticket/"):
+                    try:
+                        tid = int(path.split("/")[2])
+                    except Exception:
+                        self._send(404, "Not found", "text/plain")
+                        return
+                    ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
+                    if not ticket:
+                        self._send(404, "Not found", "text/plain")
+                        return
+                    msgs = conn.execute(
+                        "SELECT * FROM messages WHERE ticket_id = ? ORDER BY id ASC", (tid,)
+                    ).fetchall()
+                    msg_html = "".join(
+                        f"<div class='msg {m['role']}'><b>{html.escape(m['author'])}</b> "
+                        f"<span class='muted'>{m['created_at']}</span>"
+                        f"<pre style='white-space:pre-wrap'>{html.escape(m['body'])}</pre></div>"
+                        for m in msgs
+                    )
+                    body = (
+                        f"<p><a href='/'>Back</a></p><h1>{html.escape(ticket['subject'])}</h1>"
+                        f"<p class='muted'>Ticket #{tid:06d} | {ticket['status']} | "
+                        f"{ticket['priority']} | {ticket['category']} | SLA target: "
+                        f"{support_sla(ticket['priority'])}</p>{msg_html}"
+                        "<h2>Reply</h2><form method='post' action='/ticket/"
+                        f"{tid}/reply'><textarea name='body' required></textarea>"
+                        "<button type='submit'>Send reply</button></form>"
+                        f"<form method='post' action='/ticket/{tid}/close'>"
+                        "<button type='submit'>Close ticket</button></form>"
+                        f"<form method='post' action='/ticket/{tid}/reopen'>"
+                        "<button type='submit'>Reopen ticket</button></form>"
+                    )
+                    self._send(200, support_portal_html(f"Ticket #{tid:06d}", body))
+                else:
+                    self._send(404, "Not found", "text/plain")
+            finally:
+                conn.close()
+
+        def do_POST(self):
+            path = urllib.parse.urlsplit(self.path).path
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+            form = urllib.parse.parse_qs(raw)
+            conn = support_connect()
+            cfg = load_support_config()
+            try:
+                if path == "/new":
+                    subject = (form.get("subject") or [""])[0].strip()
+                    body = (form.get("body") or [""])[0].strip()
+                    priority = (form.get("priority") or ["normal"])[0]
+                    category = (form.get("category") or ["general"])[0]
+                    if not subject or not body:
+                        self._send(400, "Subject and body required", "text/plain")
+                        return
+                    tid, _, _ = support_create_ticket(conn, cfg, subject, body, priority, category)
+                    self._redirect(f"/ticket/{tid}")
+                elif path.startswith("/ticket/") and path.endswith("/reply"):
+                    try:
+                        tid = int(path.split("/")[2])
+                    except Exception:
+                        self._send(404, "Not found", "text/plain")
+                        return
+                    body = (form.get("body") or [""])[0].strip()
+                    if body:
+                        now = now_iso()
+                        conn.execute(
+                            "INSERT INTO messages (ticket_id, role, author, body, created_at) "
+                            "VALUES (?, 'user', 'You', ?, ?)",
+                            (tid, body, now),
+                        )
+                        conn.execute(
+                            "UPDATE tickets SET updated_at = ?, status = CASE WHEN status = 'closed' "
+                            "THEN 'open' ELSE status END WHERE id = ?",
+                            (now, tid),
+                        )
+                        conn.commit()
+                        reply, err = support_ticket_ai_reply(conn, cfg, tid)
+                        if reply:
+                            conn.execute(
+                                "INSERT INTO messages (ticket_id, role, author, body, created_at) "
+                                "VALUES (?, 'assistant', 'JewMOX Support', ?, ?)",
+                                (tid, reply, now_iso()),
+                            )
+                            conn.execute(
+                                "UPDATE tickets SET updated_at = ? WHERE id = ?", (now_iso(), tid)
+                            )
+                            conn.commit()
+                    self._redirect(f"/ticket/{tid}")
+                elif path.startswith("/ticket/") and (path.endswith("/close") or path.endswith("/reopen")):
+                    try:
+                        tid = int(path.split("/")[2])
+                    except Exception:
+                        self._send(404, "Not found", "text/plain")
+                        return
+                    if path.endswith("/close"):
+                        conn.execute(
+                            "UPDATE tickets SET status = 'closed', updated_at = ? WHERE id = ?",
+                            (now_iso(), tid),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE tickets SET status = 'open', updated_at = ? WHERE id = ?",
+                            (now_iso(), tid),
+                        )
+                    conn.commit()
+                    self._redirect(f"/ticket/{tid}")
+                else:
+                    self._send(404, "Not found", "text/plain")
+            finally:
+                conn.close()
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"JewMOX Support portal: http://{host}:{port}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def support_public_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(cfg)
+    key = str(out.pop("nvidia_api_key", "") or "")
+    out["key_set"] = bool(key)
+    out["key_masked"] = masked_key(key)
+    out["config_path"] = str(support_config_path())
+    return out
+
+
+def support_row_dict(row) -> Dict[str, Any]:
+    return {k: row[k] for k in row.keys()}
+
+
+def support_ticket_full(conn, ticket_id: int) -> Optional[Dict[str, Any]]:
+    ticket = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+    if not ticket:
+        return None
+    data = support_row_dict(ticket)
+    data.pop("context", None)
+    data["messages"] = [
+        support_row_dict(row)
+        for row in conn.execute(
+            "SELECT id, role, author, body, created_at FROM messages "
+            "WHERE ticket_id = ? ORDER BY id ASC",
+            (ticket_id,),
+        ).fetchall()
+    ]
+    return data
+
+
+def support_api_main(argv: List[str]) -> int:
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+        if not isinstance(req, dict):
+            raise ValueError("request must be a JSON object")
+        action = req.get("action")
+        if action == "config_get":
+            cfg = load_support_config()
+            result: Dict[str, Any] = {"config": support_public_config(cfg)}
+        elif action == "config_set":
+            cfg = load_support_config()
+            if req.get("clear_key"):
+                cfg["nvidia_api_key"] = ""
+            if req.get("key"):
+                cfg["nvidia_api_key"] = str(req["key"]).strip()
+            for field in ("model", "base_url", "tier"):
+                if req.get(field):
+                    cfg[field] = str(req[field]).strip()
+            if req.get("temperature") is not None:
+                cfg["temperature"] = float(req["temperature"])
+            if req.get("max_tokens") is not None:
+                cfg["max_tokens"] = int(req["max_tokens"])
+            save_support_config(cfg)
+            result = {"config": support_public_config(cfg)}
+        elif action == "tickets_list":
+            conn = support_connect()
+            try:
+                rows = conn.execute(
+                    "SELECT t.*, (SELECT COUNT(*) FROM messages m WHERE m.ticket_id = t.id) "
+                    "AS message_count FROM tickets t ORDER BY t.updated_at DESC, t.id DESC"
+                ).fetchall()
+                tickets = []
+                for row in rows:
+                    item = support_row_dict(row)
+                    item.pop("context", None)
+                    tickets.append(item)
+                result = {"tickets": tickets}
+            finally:
+                conn.close()
+        elif action == "ticket_show":
+            conn = support_connect()
+            try:
+                tid = int(req.get("id", 0))
+                ticket = support_ticket_full(conn, tid)
+                if not ticket:
+                    raise ValueError(f"ticket {tid} not found")
+                result = {"ticket": ticket}
+            finally:
+                conn.close()
+        elif action == "job_poll":
+            conn = support_connect()
+            try:
+                job_id = str(req.get("job_id", ""))
+                job = conn.execute("SELECT * FROM ai_jobs WHERE id = ?", (job_id,)).fetchone()
+                if not job:
+                    raise ValueError("job not found")
+                job_data = support_row_dict(job)
+                ticket_data = None
+                if job_data.get("status") == "done":
+                    ticket_data = support_ticket_full(conn, int(job_data["ticket_id"]))
+                result = {"job": job_data, "ticket": ticket_data}
+            finally:
+                conn.close()
+        elif action in ("ticket_new", "ticket_reply", "ticket_close", "ticket_reopen", "ticket_delete"):
+            cfg = load_support_config()
+            conn = support_connect()
+            try:
+                if action == "ticket_new":
+                    subject = str(req.get("subject", "")).strip()
+                    description = str(req.get("description", "")).strip() or subject
+                    if not subject:
+                        raise ValueError("subject is required")
+                    priority = str(req.get("priority", "normal"))
+                    category = str(req.get("category", "general"))
+                    if req.get("stream"):
+                        tid, _, ai_err = support_create_ticket(
+                            conn, cfg, subject, description, priority, category, no_ai=True
+                        )
+                        job_id = start_ai_job(conn, cfg, tid)
+                        result = {"ticket": support_ticket_full(conn, tid), "job_id": job_id}
+                    else:
+                        tid, _, ai_err = support_create_ticket(
+                            conn, cfg, subject, description, priority, category
+                        )
+                        conn.close()
+                        conn = support_connect()
+                        result = {"ticket": support_ticket_full(conn, tid), "ai_error": ai_err}
+                elif action == "ticket_reply":
+                    tid = int(req.get("id", 0))
+                    message = str(req.get("message", "")).strip()
+                    if not message:
+                        raise ValueError("message is required")
+                    ticket = conn.execute("SELECT id FROM tickets WHERE id = ?", (tid,)).fetchone()
+                    if not ticket:
+                        raise ValueError(f"ticket {tid} not found")
+                    now = now_iso()
+                    conn.execute(
+                        "INSERT INTO messages (ticket_id, role, author, body, created_at) "
+                        "VALUES (?, 'user', 'You', ?, ?)",
+                        (tid, message, now),
+                    )
+                    conn.execute(
+                        "UPDATE tickets SET updated_at = ?, status = CASE WHEN status = 'closed' "
+                        "THEN 'open' ELSE status END WHERE id = ?",
+                        (now, tid),
+                    )
+                    conn.commit()
+                    if req.get("stream"):
+                        job_id = start_ai_job(conn, cfg, tid)
+                        result = {"ticket": support_ticket_full(conn, tid), "job_id": job_id}
+                    else:
+                        reply, ai_err = support_ticket_ai_reply(conn, cfg, tid)
+                        if reply:
+                            conn.execute(
+                                "INSERT INTO messages (ticket_id, role, author, body, created_at) "
+                                "VALUES (?, 'assistant', 'JewMOX Support', ?, ?)",
+                                (tid, reply, now_iso()),
+                            )
+                            conn.execute(
+                                "UPDATE tickets SET updated_at = ? WHERE id = ?", (now_iso(), tid)
+                            )
+                            conn.commit()
+                        result = {"ticket": support_ticket_full(conn, tid), "ai_error": ai_err}
+                elif action == "ticket_close":
+                    tid = int(req.get("id", 0))
+                    now = now_iso()
+                    conn.execute(
+                        "UPDATE tickets SET status = 'closed', updated_at = ? WHERE id = ?",
+                        (now, tid),
+                    )
+                    note = str(req.get("note", "")).strip()
+                    if note:
+                        conn.execute(
+                            "INSERT INTO messages (ticket_id, role, author, body, created_at) "
+                            "VALUES (?, 'assistant', 'JewMOX Support', ?, ?)",
+                            (tid, "Ticket closed: " + note, now),
+                        )
+                    conn.commit()
+                    result = {"ticket": support_ticket_full(conn, tid)}
+                elif action == "ticket_reopen":
+                    tid = int(req.get("id", 0))
+                    conn.execute(
+                        "UPDATE tickets SET status = 'open', updated_at = ? WHERE id = ?",
+                        (now_iso(), tid),
+                    )
+                    conn.commit()
+                    result = {"ticket": support_ticket_full(conn, tid)}
+                else:
+                    tid = int(req.get("id", 0))
+                    conn.execute("DELETE FROM messages WHERE ticket_id = ?", (tid,))
+                    conn.execute("DELETE FROM tickets WHERE id = ?", (tid,))
+                    conn.commit()
+                    result = {"deleted": tid}
+            finally:
+                conn.close()
+        elif action == "chat":
+            cfg = load_support_config()
+            message = str(req.get("message", "")).strip()
+            if not message:
+                raise ValueError("message is required")
+            context = support_system_context()
+            reply, ai_err = nvidia_chat(
+                cfg,
+                [
+                    {"role": "system", "content": support_system_prompt(cfg, context)},
+                    {"role": "user", "content": message},
+                ],
+            )
+            result = {"reply": reply, "ai_error": ai_err}
+        else:
+            raise ValueError(f"unknown action: {action!r}")
+        print(json.dumps({"ok": True, **result}))
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 0
+
+
+def support_main(argv: List[str]) -> int:
+    if argv and argv[0] == "api":
+        return support_api_main(argv[1:])
+    if argv and argv[0] == "stream-worker":
+        return support_stream_worker(argv[1:])
+
+    parser = argparse.ArgumentParser(
+        prog="jewmox-install.py support",
+        description="JewMOX Support: ticket system with NVIDIA Nemotron AI.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_cfg = sub.add_parser("config", help="configure NVIDIA API key and model")
+    p_cfg.add_argument("--key", help="NVIDIA API key (nvapi-...)")
+    p_cfg.add_argument("--set-key", action="store_true", help="prompt for NVIDIA API key")
+    p_cfg.add_argument("--model", help=f"model id (default {SUPPORT_MODEL_DEFAULT})")
+    p_cfg.add_argument("--base-url", help=f"API base URL (default {SUPPORT_BASE_DEFAULT})")
+    p_cfg.add_argument("--temperature", type=float)
+    p_cfg.add_argument("--max-tokens", type=int)
+    p_cfg.add_argument("--tier", help="support tier label (default Premium)")
+    p_cfg.add_argument("--show", action="store_true", help="show current config")
+    p_cfg.set_defaults(func=support_cmd_config)
+
+    p_new = sub.add_parser("new", help="create a support ticket")
+    p_new.add_argument("subject")
+    p_new.add_argument("description", nargs="*")
+    p_new.add_argument("--priority", choices=["low", "normal", "high", "urgent"], default="normal")
+    p_new.add_argument("--category",
+                       choices=["general", "pve", "ceph", "storage", "network", "vm", "container"],
+                       default="general")
+    p_new.add_argument("--no-ai", action="store_true")
+    p_new.set_defaults(func=support_cmd_new)
+
+    p_list = sub.add_parser("list", help="list support tickets")
+    p_list.add_argument("--all", action="store_true")
+    p_list.add_argument("--status", choices=["open", "closed"])
+    p_list.set_defaults(func=support_cmd_list)
+
+    p_show = sub.add_parser("show", help="show a ticket and conversation")
+    p_show.add_argument("ticket_id", type=int)
+    p_show.set_defaults(func=support_cmd_show)
+
+    p_reply = sub.add_parser("reply", help="reply to a ticket and get an AI response")
+    p_reply.add_argument("ticket_id", type=int)
+    p_reply.add_argument("message", nargs="+")
+    p_reply.add_argument("--no-ai", action="store_true")
+    p_reply.set_defaults(func=support_cmd_reply)
+
+    p_close = sub.add_parser("close", help="close a ticket")
+    p_close.add_argument("ticket_id", type=int)
+    p_close.add_argument("--note")
+    p_close.set_defaults(func=support_cmd_close)
+
+    p_reopen = sub.add_parser("reopen", help="reopen a ticket")
+    p_reopen.add_argument("ticket_id", type=int)
+    p_reopen.set_defaults(func=support_cmd_reopen)
+
+    p_del = sub.add_parser("delete", help="delete a ticket")
+    p_del.add_argument("ticket_id", type=int)
+    p_del.add_argument("--yes", action="store_true")
+    p_del.set_defaults(func=support_cmd_delete)
+
+    p_chat = sub.add_parser("chat", help="one-off AI support chat without a ticket")
+    p_chat.add_argument("message", nargs="+")
+    p_chat.set_defaults(func=support_cmd_chat)
+
+    p_status = sub.add_parser("status", help="show support config and ticket counts")
+    p_status.set_defaults(func=support_cmd_status)
+
+    p_portal = sub.add_parser("portal", help="start local web support portal")
+    p_portal.add_argument("--host", default="127.0.0.1")
+    p_portal.add_argument("--port", type=int, default=8765)
+    p_portal.set_defaults(func=support_cmd_portal)
+
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args) or 0)
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv_list = list(argv) if argv is not None else list(sys.argv[1:])
+    if argv_list and argv_list[0] == "support":
+        is_internal = len(argv_list) > 1 and argv_list[1] in ("api", "stream-worker")
+        if (
+            not is_internal
+            and os.geteuid() != 0
+            and shutil.which("sudo")
+            and "--no-elevate" not in argv_list
+        ):
+            sudo = shutil.which("sudo") or "sudo"
+            env = os.environ.copy()
+            os.execvpe(sudo, [sudo, sys.executable, os.path.abspath(__file__), *argv_list], env)
+        return support_main(argv_list[1:])
     parser = argparse.ArgumentParser(
         prog="jewmox-install.py",
         description="Unlock Proxmox VE enterprise subscription features for free, "
@@ -2432,6 +5237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--no-subscription-patch", dest="subscription_patch", action="store_false", default=True)
     parser.add_argument("--no-license-file", dest="license_file", action="store_false", default=True)
     parser.add_argument("--no-ui-nag", dest="ui_nag", action="store_false", default=True)
+    parser.add_argument("--no-support-ui", dest="support_ui", action="store_false", default=True)
     parser.add_argument("--no-repos", dest="repos", action="store_false", default=True)
     parser.add_argument("--no-pve-repo", dest="pve_repo", action="store_false", default=True)
     parser.add_argument("--no-ceph-repos", dest="ceph_repos", action="store_false", default=True)
@@ -2465,6 +5271,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         subscription_patch=args.subscription_patch,
         license_file=args.license_file,
         ui_nag=args.ui_nag,
+        support_ui=args.support_ui,
         repos=args.repos,
         pve_repo=args.pve_repo,
         ceph_repos=args.ceph_repos,
@@ -2615,6 +5422,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         r = run_module(module_repos_pve)
         core_failed = core_failed or r.status == "FAILED"
         r = run_module(module_repos_ceph)
+        core_failed = core_failed or r.status == "FAILED"
+        r = run_module(module_ceph_defaults)
+        core_failed = core_failed or r.status == "FAILED"
+
+        app.log.step("Installing JewMOX Support UI")
+        r = run_module(module_support_ui)
         core_failed = core_failed or r.status == "FAILED"
 
         if cfg.rebrand:
