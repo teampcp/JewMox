@@ -1,6 +1,6 @@
 # jewmox-install.py
 
-Proxmox VE subscription unlocker, free repo configurator, and JewMOX UI rebrand.
+Proxmox VE subscription unlocker, free repo configurator, JewMOX UI rebrand, and built-in AI support chat inside the Proxmox Support tab.
 
 Run as root on a Proxmox VE host (PVE 6/7/8/9, amd64 or arm64).
 
@@ -14,8 +14,10 @@ Run as root on a Proxmox VE host (PVE 6/7/8/9, amd64 or arm64).
 | Web UI nag | `proxmoxlib.js` and `proxmoxlib.min.js` no longer show the "No valid subscription" warning. |
 | PVE repository | Disables `pve-enterprise`, enables official free `pve-no-subscription` for the detected Debian codename. |
 | Ceph repository | Disables `ceph-<release>` enterprise repo, enables official free `ceph-<release>` `no-subscription` repo. |
+| Ceph defaults | Patches `pveceph` CLI and web install wizard so new Ceph installs default to the free `no-subscription` repo instead of the enterprise repo. |
 | JewMOX branding | Replaces Proxmox logos, favicon, PWA/mobile icons, login title, and workspace title with JewMOX branding. |
 | Upgrade persistence | Installs itself to `/usr/local/sbin/jewmox-install.py` and adds `/etc/apt/apt.conf.d/99jewmox-install` so patches are re-applied after package upgrades. |
+| Support UI | Adds a JewMOX AI Support chat to Datacenter -> Support: streaming replies, markdown rendering, ticket history, right-click ticket delete, auto-refresh, and a Settings dialog for the NVIDIA API key. |
 
 Paid `enterprise.proxmox.com` still requires a real vendor key. The script disables it and uses the official free no-subscription repos, which carry the same Proxmox and Ceph packages.
 
@@ -30,6 +32,41 @@ If the file is already on the machine:
 ```bash
 sudo python3 jewmox-install.py
 ```
+
+## Support tickets (JewMOX AI)
+
+Built into the same `jewmox-install.py` script and into the Proxmox UI under Datacenter -> Support.
+Open Datacenter -> Support, click Settings, paste an NVIDIA API key, and save. No restart needed.
+Requires Proxmox permission `Sys.Audit` for reading and `Sys.Modify` for saving config/tickets on `/` (root@pam has both).
+
+```bash
+sudo python3 jewmox-install.py support config --set-key   # interactive, hidden input
+sudo python3 jewmox-install.py support config --show
+sudo python3 jewmox-install.py support new "Subject" "Description"
+sudo python3 jewmox-install.py support list
+sudo python3 jewmox-install.py support show 1
+sudo python3 jewmox-install.py support reply 1 "Message"
+sudo python3 jewmox-install.py support close 1
+sudo python3 jewmox-install.py support reopen 1
+sudo python3 jewmox-install.py support delete 1 --yes
+sudo python3 jewmox-install.py support chat "Quick question"
+sudo python3 jewmox-install.py support status
+sudo python3 jewmox-install.py support portal --host 127.0.0.1 --port 8765
+```
+
+- Default model: `nvidia/nemotron-3-ultra-550b-a55b` (configurable with `support config --model` or `/etc/jewmox/support.json`)
+- API key sources: `config --key`, `NVIDIA_API_KEY` or `JEWMOX_NVIDIA_API_KEY` env vars
+- UI: `https://<host>:8006` -> Datacenter -> Support -> JewMOX AI Support panel (streaming AI replies, markdown rendering, ticket history, settings)
+- Right-click a ticket in Tickets list to open or delete it
+- Support panel is responsive and composer stays at the bottom; tickets and open chat auto-refresh every 10 seconds
+- Config file: `/etc/jewmox/support.json` (mode 0640, `root:www-data` or `www-data:www-data`)
+- Ticket database: `/var/lib/jewmox-support/tickets.db` (mode 0660, group `www-data`)
+- Portal: optional local web ticket UI at `http://127.0.0.1:8765`
+- Streaming: AI replies stream into the chat via background job polling; no blocking loading popup.
+- No API key is embedded in the script.
+- AI access is read-only: it sees a small host context summary and can only suggest commands; it cannot execute commands or change the server.
+- PVE API permissions: `Sys.Audit` on `/` to read support config/tickets; `Sys.Modify` on `/` to save settings, create/reply/close/delete tickets, and use AI chat.
+- Support files are group-readable/writable only by `root` and `www-data`; never world readable.
 
 ## Commands
 
@@ -51,6 +88,7 @@ sudo python3 jewmox-install.py
 | `--no-subscription-patch` | Skip patching `/usr/share/perl5/PVE/API2/Subscription.pm`. |
 | `--no-license-file` | Skip writing `/etc/subscription`. |
 | `--no-ui-nag` | Skip patching `proxmoxlib.js` / `proxmoxlib.min.js`. |
+| `--no-support-ui` | Skip installing the JewMOX Support UI and API endpoints. |
 | `--no-repos` | Skip all repository configuration. |
 | `--no-pve-repo` | Skip PVE repo changes (enterprise disable, no-subscription enable). |
 | `--no-ceph-repos` | Skip Ceph repo changes. |
@@ -114,6 +152,10 @@ sudo python3 jewmox-install.py --uninstall
 | Path | Purpose |
 | --- | --- |
 | `/usr/share/perl5/PVE/API2/Subscription.pm` | Subscription API patches. |
+| `/usr/share/perl5/PVE/API2/JewMOX.pm` | Support API endpoints under `/api2/json/jewmox/...`. |
+| `/usr/share/perl5/PVE/API2.pm` | Registers the JewMOX API route. |
+| `/usr/share/perl5/PVE/CLI/pveceph.pm` | Ceph install defaults to free `no-subscription` repo. |
+| `/usr/share/pve-manager/js/pvemanagerlib.js` | Support chat UI, Ceph wizard default, title rebrand. |
 | `/etc/subscription` | Fake active license file (mode 0600). |
 | `/usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js` | UI nag bypass. |
 | `/usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.min.js` | UI nag bypass (minified). |
@@ -124,3 +166,5 @@ sudo python3 jewmox-install.py --uninstall
 | `/usr/local/sbin/jewmox-install.py` | Installed copy. |
 | `/etc/apt/apt.conf.d/99jewmox-install` | APT post-invoke hook. |
 | `/var/lib/jewmox-install/` | Manifest, backups, lock file (mode 0700). |
+| `/etc/jewmox/support.json` | NVIDIA API key and support config (mode 0640, no world access). |
+| `/var/lib/jewmox-support/tickets.db` | Support tickets and AI jobs database (mode 0660). |
