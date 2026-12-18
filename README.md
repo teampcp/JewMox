@@ -1,5 +1,5 @@
 # jewmox-install.py
-
+  
 Proxmox VE subscription unlocker, free repo configurator, JewMOX UI rebrand, and built-in AI support chat inside the Proxmox Support tab.
 
 Run as root on a Proxmox VE host (PVE 6/7/8/9, amd64 or arm64).
