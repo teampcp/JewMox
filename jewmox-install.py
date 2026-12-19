@@ -2,7 +2,7 @@
 """jewmox-install.py - Proxmox VE enterprise subscription unlocker and JewMOX rebrand.
 
 Single-file, stdlib-only script for Proxmox VE 6/7/8/9. Run as root.
-
+                                                ^^^^^^^^^^^^
 What it does:
   - Patches PVE::API2::Subscription so the node reports an active Premium
     subscription (8-socket key, amd64 or arm64).
