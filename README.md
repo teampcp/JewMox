@@ -1,4 +1,5 @@
 # jewmox-install.py
+xmas but you're still not using jewmox??
   
 Proxmox VE subscription unlocker, free repo configurator, JewMOX UI rebrand, and built-in AI support chat inside the Proxmox Support tab.
 
